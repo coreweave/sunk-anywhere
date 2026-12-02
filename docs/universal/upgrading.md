@@ -7,7 +7,7 @@ Two things break on every Helm upgrade and require post-upgrade fixes.
 1. **gres.conf is overwritten.** The chart hardcodes `AutoDetect=nvml` which fails silently in SUNK containers. Manual GPU configuration is destroyed.
 2. **Provider system tolerations may be reverted.** Provider control plane reconciliation may strip the lock taint toleration from system pods.
 
-The post-upgrade script (`infrastructure/sunk-post-upgrade.sh`) automates the required fixups.
+The post-upgrade script (`infrastructure/<provider>/sunk-post-upgrade.sh`, where `<provider>` is `gke` or `eks`) automates the required fixups.
 
 ## Pre-Upgrade Checklist
 
@@ -41,7 +41,8 @@ helm upgrade slurm coreweave/slurm -n tenant-slurm \
   --timeout=5m
 
 # Post-upgrade fixes (gres.conf, tolerations, pod restarts)
-bash infrastructure/sunk-post-upgrade.sh
+# Replace <provider> with gke or eks
+bash infrastructure/<provider>/sunk-post-upgrade.sh
 
 # Re-enable partitions
 kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- scontrol update PartitionName=ALL State=UP

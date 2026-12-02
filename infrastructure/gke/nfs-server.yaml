@@ -21,7 +21,7 @@
 #     for the rationale)
 #
 # For other providers, use the matching file:
-#   - EKS: infrastructure/eks/nfs-server.yaml
+#   - EKS: infrastructure/eks/storage/nfs-server-pod-eks.yaml
 #   - Bare-metal/unknown: infrastructure/universal/nfs-server.yaml (template)
 ---
 apiVersion: v1

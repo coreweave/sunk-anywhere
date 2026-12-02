@@ -337,7 +337,8 @@ Adjust the path (`/usr/local/nvidia`) if your provider mounts drivers elsewhere.
 
 ```bash
 # After initial deploy
-bash infrastructure/sunk-post-upgrade.sh
+# Replace <provider> with gke or eks
+bash infrastructure/<provider>/sunk-post-upgrade.sh
 
 # Or manually patch the ConfigMap with explicit entries:
 # NodeName=<gpu-pod> Name=gpu Type=<type> File=/dev/nvidia0
@@ -361,7 +362,8 @@ kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- \
 **Fix:** Re-run the gres.conf patch after every Helm upgrade:
 
 ```bash
-bash infrastructure/sunk-post-upgrade.sh
+# Replace <provider> with gke or eks
+bash infrastructure/<provider>/sunk-post-upgrade.sh
 ```
 
 ### Pod stuck Pending with "Insufficient nvidia.com/gpu"
@@ -635,7 +637,8 @@ helm diff upgrade slurm coreweave/slurm \
 After upgrading, always run the post-upgrade script:
 
 ```bash
-bash infrastructure/sunk-post-upgrade.sh
+# Replace <provider> with gke or eks
+bash infrastructure/<provider>/sunk-post-upgrade.sh
 ```
 
 This re-patches gres.conf, re-patches system tolerations, restarts GPU pods, and resumes nodes.
@@ -644,7 +647,7 @@ This re-patches gres.conf, re-patches system tolerations, restarts GPU pods, and
 
 **Cause:** gres.conf was overwritten by the chart (expected behavior).
 
-**Fix:** `bash infrastructure/sunk-post-upgrade.sh`. If auto-detection picks wrong values, restore from your backup:
+**Fix:** `bash infrastructure/<provider>/sunk-post-upgrade.sh`. If auto-detection picks wrong values, restore from your backup:
 
 ```bash
 cat gres-backup.yaml | grep -A 5 "gres.conf"

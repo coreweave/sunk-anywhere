@@ -31,9 +31,9 @@ SUNK is deployed via two Helm charts plus a handful of infrastructure manifests.
 
 | Component | Manifest | Role |
 |-----------|----------|------|
-| NFS Server | `infrastructure/nfs-server.yaml` | In-cluster userspace NFS backed by a persistent volume. Provides shared `/home` across all pods |
-| System Pod Toleration Patch | `infrastructure/patch-*-tolerations.sh` | Patches provider-managed system pods to survive the lock taint (see below) |
-| OpenLDAP (optional) | `infrastructure/openldap.yaml` | Lightweight LDAP for multi-user identity. Feeds nsscache for UID/GID resolution |
+| NFS Server | `infrastructure/gke/nfs-server.yaml`, `infrastructure/eks/storage/nfs-server-pod-eks.yaml`, or the `infrastructure/universal/nfs-server.yaml` template | In-cluster userspace NFS backed by a persistent volume. Provides shared `/home` across all pods |
+| System Pod Toleration Patch | `infrastructure/<provider>/patch-<provider>-tolerations.sh` | Patches provider-managed system pods to survive the lock taint (see below) |
+| OpenLDAP (optional) | `infrastructure/universal/openldap.yaml` | Lightweight LDAP for multi-user identity. Feeds nsscache for UID/GID resolution |
 
 ### Dependencies (third-party)
 

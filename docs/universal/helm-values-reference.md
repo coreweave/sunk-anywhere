@@ -552,7 +552,7 @@ LDAP-backed user provisioning. Runs as a CronJob every minute, pulling POSIX use
     shadow: []
 ```
 
-Points at the in-cluster OpenLDAP instance deployed via `infrastructure/openldap.yaml`. Key settings:
+Points at the in-cluster OpenLDAP instance deployed via `infrastructure/universal/openldap.yaml`. Key settings:
 
 - `cache: files` and `files_dir: /etc/nsscache` write cached passwd/group/shadow data to flat files, which nsswitch reads via the `cache` source.
 - `maps` controls which POSIX databases are synced. `passwd`, `group`, and `shadow` cover user accounts, groups, and password aging.
@@ -714,7 +714,7 @@ global:
       mountPath: /home
 ```
 
-3. Skip deploying `infrastructure/nfs-server.yaml`.
+3. Skip deploying the in-cluster NFS server manifest (for example, `infrastructure/gke/nfs-server.yaml`).
 
 ### Expose login via LoadBalancer
 

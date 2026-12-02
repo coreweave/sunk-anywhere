@@ -138,10 +138,10 @@ Use `nsscache.existingSecret` to store the SCIM auth token.
 
 Minimal steps to get OpenLDAP running for evaluation. For full details, see the skill guide.
 
-1. Create `infrastructure/openldap.yaml` with a Deployment, Service, and seed ConfigMap.
-   - Use the `copy-seed` init container pattern (ConfigMap volumes are read-only in most providers).
-   - Set `LDAP_REMOVE_CONFIG_AFTER_SETUP=false` to prevent the image from deleting seed LDIFs.
-2. Apply: `kubectl apply -f infrastructure/openldap.yaml`
+1. Review `infrastructure/universal/openldap.yaml`, which ships a Deployment, Service, and seed ConfigMap.
+   - It uses the `copy-seed` init container pattern (ConfigMap volumes are read-only in most providers).
+   - It sets `LDAP_REMOVE_CONFIG_AFTER_SETUP=false` to prevent the image from deleting seed LDIFs.
+2. Apply: `kubectl apply -f infrastructure/universal/openldap.yaml`
 3. Create the bind secret: `kubectl create secret generic nsscache-ldap-credentials --from-literal=nsscache-ldap-password='readonly' -n tenant-slurm`
 4. Add the `nsscache:` block to `helm-values/slurm-values.yaml` (see skill guide for full config).
 5. Run `helm upgrade` and restart the login pod.
