@@ -17,7 +17,7 @@ The SUNK operator hardcodes `sunk.coreweave.com/lock=true:NoExecute` on every no
 **Fix:** Run the toleration patch script:
 
 ```bash
-bash infrastructure/patch-gke-tolerations.sh
+bash infrastructure/gke/patch-gke-tolerations.sh
 ```
 
 Verify recovery:
@@ -32,7 +32,7 @@ kubectl get pods -n kube-system -l k8s-app=konnectivity-agent -o wide
 
 **Cause:** kube-dns was evicted from compute nodes.
 
-**Fix:** Run `bash infrastructure/patch-gke-tolerations.sh`. Then test:
+**Fix:** Run `bash infrastructure/gke/patch-gke-tolerations.sh`. Then test:
 
 ```bash
 kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- nslookup kubernetes.default
@@ -47,7 +47,7 @@ kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- nslookup kubernetes.defaul
 **Fix:**
 
 ```bash
-bash infrastructure/patch-gke-tolerations.sh
+bash infrastructure/gke/patch-gke-tolerations.sh
 kubectl rollout restart -n cert-manager deployment/cert-manager
 # Wait 2 minutes for cert renewal
 ```
@@ -58,7 +58,7 @@ kubectl rollout restart -n cert-manager deployment/cert-manager
 
 **Cause:** GKE control plane reconciliation periodically reverts managed Deployment specs, stripping the toleration.
 
-**Fix:** Re-run `bash infrastructure/patch-gke-tolerations.sh` after any GKE cluster or control plane upgrade. Consider monitoring for evicted system pods or scheduling the script to run periodically.
+**Fix:** Re-run `bash infrastructure/gke/patch-gke-tolerations.sh` after any GKE cluster or control plane upgrade. Consider monitoring for evicted system pods or scheduling the script to run periodically.
 
 ### What breaks without the lock taint toleration (GKE)
 
@@ -254,7 +254,7 @@ Only `itsthenetwork/nfs-server-alpine:12` works on GKE's Container-Optimized OS 
 
 **Cause:** GKE reconciliation stripped the lock taint toleration during the upgrade.
 
-**Fix:** `bash infrastructure/patch-gke-tolerations.sh`
+**Fix:** `bash infrastructure/gke/patch-gke-tolerations.sh`
 
 ### MOCO MySQL unhealthy after GKE upgrade
 
@@ -263,7 +263,7 @@ Only `itsthenetwork/nfs-server-alpine:12` works on GKE's Container-Optimized OS 
 **Fix:**
 
 ```bash
-bash infrastructure/patch-gke-tolerations.sh
+bash infrastructure/gke/patch-gke-tolerations.sh
 kubectl rollout restart -n cert-manager deployment/cert-manager
 # Wait 5 minutes for cert renewal
 ```
@@ -320,4 +320,4 @@ global:
       mountPath: /home
 ```
 
-3. Skip deploying `infrastructure/nfs-server.yaml`.
+3. Skip deploying `infrastructure/gke/nfs-server.yaml`.

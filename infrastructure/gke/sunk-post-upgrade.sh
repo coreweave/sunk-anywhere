@@ -14,10 +14,10 @@
 #   4. Resumes GPU nodes in Slurm after they rejoin
 #
 # Usage:
-#   bash infrastructure/sunk-post-upgrade.sh
-#   bash infrastructure/sunk-post-upgrade.sh --skip-tolerations
-#   bash infrastructure/sunk-post-upgrade.sh --skip-gres
-#   NAMESPACE=my-slurm bash infrastructure/sunk-post-upgrade.sh
+#   bash infrastructure/gke/sunk-post-upgrade.sh
+#   bash infrastructure/gke/sunk-post-upgrade.sh --skip-tolerations
+#   bash infrastructure/gke/sunk-post-upgrade.sh --skip-gres
+#   NAMESPACE=my-slurm bash infrastructure/gke/sunk-post-upgrade.sh
 
 set -euo pipefail
 

@@ -84,14 +84,14 @@ helm install moco moco/moco --namespace moco-system
 
 Slurm requires a shared `/home` filesystem. Options for bare-metal:
 
-**Dev/test:** In-cluster NFS server (see `infrastructure/nfs-server.yaml`).
+**Dev/test:** In-cluster NFS server (see `infrastructure/universal/nfs-server.yaml`).
 
 **Production:** External NFS server, Weka, or Lustre.
 
 For the in-cluster NFS server:
 
 ```bash
-kubectl apply -f infrastructure/nfs-server.yaml
+kubectl apply -f infrastructure/universal/nfs-server.yaml
 kubectl wait --for=condition=available deployment/nfs-server \
   -n tenant-slurm --timeout=120s
 ```

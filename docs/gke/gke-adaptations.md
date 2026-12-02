@@ -74,7 +74,7 @@ DefMemPerCPU = (node_allocatable_memory_MB - reservedMemory_MB) / cpus_available
 
 **NFS image compatibility.** Only `itsthenetwork/nfs-server-alpine:12` works on GKE's Container-Optimized OS nodes. Kernel-based NFS servers fail because COS does not load the NFS kernel module. The registry.k8s.io NFS image fails because its Docker manifest v1 format is rejected by containerd v2.1.
 
-**System pod patches are not durable.** GKE can revert toleration patches during cluster upgrades. Monitor for broken `kubectl exec` or DNS after upgrades and re-run `infrastructure/patch-gke-tolerations.sh`.
+**System pod patches are not durable.** GKE can revert toleration patches during cluster upgrades. Monitor for broken `kubectl exec` or DNS after upgrades and re-run `infrastructure/gke/patch-gke-tolerations.sh`.
 
 **Syncer/scheduler startup delay.** After `helm install`, syncer and scheduler pods show `CreateContainerConfigError` for 2-3 minutes. This is normal. The secret job must generate JWT tokens first, which requires the controller to be fully running. Do not delete or restart these pods during this window.
 

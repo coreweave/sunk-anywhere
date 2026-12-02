@@ -168,7 +168,7 @@ Only `itsthenetwork/nfs-server-alpine:12` works on GKE's Container-Optimized OS 
 The NFS server manifest is provided in the repo:
 
 ```bash
-kubectl apply -f infrastructure/nfs-server.yaml
+kubectl apply -f infrastructure/gke/nfs-server.yaml
 ```
 
 Wait for it to become available before proceeding:
@@ -248,6 +248,15 @@ The values file at `helm-values/slurm-values.yaml` contains all the GKE-specific
 
 The Slurm chart is designed for CoreWeave infrastructure. Several defaults must be overridden for GKE. See [gke-adaptations.md](gke-adaptations.md) for the full table of overrides and their rationale.
 
+### Install the enroot seccomp profile
+
+The GKE values keep Pyxis on (`compute.pyxis.enabled: true`), and Pyxis expects a seccomp profile at `/var/lib/kubelet/seccomp/profiles/enroot` on every node. GKE does not ship that file. Apply the installer DaemonSet **before** installing the Slurm chart, otherwise compute pods get stuck in `Init:CreateContainerError`:
+
+```bash
+kubectl apply -f infrastructure/universal/seccomp-installer-daemonset.yaml
+kubectl rollout status -n seccomp-installer ds/seccomp-installer --timeout=120s
+```
+
 ### Deploy
 
 ```bash
@@ -270,7 +279,7 @@ After `helm install`, the `slurm-syncer` and `slurm-scheduler` pods will show `C
 After the SUNK operator taints compute nodes, GKE system pods on those nodes get evicted. A patch script adds the lock taint toleration to all affected system deployments:
 
 ```bash
-bash infrastructure/patch-gke-tolerations.sh
+bash infrastructure/gke/patch-gke-tolerations.sh
 ```
 
 This patches deployments in `kube-system` (konnectivity-agent, kube-dns, metrics-server, etc.), `cert-manager`, `moco-system`, and `gmp-system`.
@@ -298,7 +307,7 @@ All pods should show `Running` or `Completed`. The syncer and scheduler may show
 kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- sinfo
 ```
 
-All nodes should show `idle` state. If `kubectl exec` returns "No agent available", re-run `bash infrastructure/patch-gke-tolerations.sh`.
+All nodes should show `idle` state. If `kubectl exec` returns "No agent available", re-run `bash infrastructure/gke/patch-gke-tolerations.sh`.
 
 ### Check 3: Job Execution Works
 
@@ -443,11 +452,11 @@ After the base deployment is verified:
 
 | Capability | Skill | Description |
 |------------|-------|-------------|
-| GPU workers | `add-gpu-nodes-to-sunk` | Add GPU node pools and configure Slurm gres |
+| GPU workers | `add-gpu-nodes-to-gke` | Add GPU node pools and configure Slurm gres |
 | GPU monitoring | `setup-sunk-gpu-monitoring` | DCGM Exporter, Cloud Monitoring dashboards, GCM health checks |
 | User authentication | `configure-sunk-user-auth` | OpenLDAP, nsscache, SSH public key injection |
 | System pod patching | `patch-gke-system-tolerations` | Automated fix for system pods evicted by the lock taint |
-| Helm upgrades | `upgrade-sunk-on-gke` | Full upgrade checklist with pre/post checks |
+| Helm upgrades | `upgrade-sunk` | Full upgrade checklist with pre/post checks |
 | SkyPilot integration | `connect-skypilot-to-sunk` | Kubernetes-native job submission via SkyPilot |
 
 See also:

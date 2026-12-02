@@ -24,7 +24,7 @@ Deploy OpenLDAP as the POSIX user/group directory and configure the SUNK Helm ch
 
 ## Step 1: Deploy OpenLDAP
 
-Create `infrastructure/openldap.yaml` with a Deployment, Service, and seed ConfigMap.
+Deploy OpenLDAP from `infrastructure/universal/openldap.yaml`, which ships a Deployment, Service, and seed ConfigMap.
 
 ### Provider-specific notes for osixia/openldap:1.5.0
 
@@ -163,7 +163,7 @@ data:
 Deploy and verify:
 
 ```bash
-kubectl apply -f infrastructure/openldap.yaml
+kubectl apply -f infrastructure/universal/openldap.yaml
 
 # Wait for pod to be ready
 kubectl wait -n tenant-slurm deployment/openldap --for=condition=Available --timeout=120s
@@ -374,7 +374,7 @@ sshPublicKey: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... testuser@sunk
 ```
 
 If OpenLDAP is already running, either:
-- Redeploy: `kubectl delete -f infrastructure/openldap.yaml && kubectl apply -f infrastructure/openldap.yaml`
+- Redeploy: `kubectl delete -f infrastructure/universal/openldap.yaml && kubectl apply -f infrastructure/universal/openldap.yaml`
 - Or add the key via ldapmodify:
   ```bash
   kubectl exec -n tenant-slurm deployment/openldap -- \
