@@ -367,7 +367,7 @@ SLURM_CONF_CM="${SLURM_RELEASE:-slurm}-slurm-conf"
 kubectl get configmap "${SLURM_RELEASE:-slurm}-cgroup-conf" -n $SLURM_NS -o yaml > "$DUMP_DIR/slurm-k8s/cgroup-conf.yaml" 2>&1 || true
 kubectl get configmap "$SLURM_CONF_CM" -n $SLURM_NS -o yaml > "$DUMP_DIR/slurm-k8s/gres-conf.yaml" 2>&1 || true
 kubectl get configmap "$SLURM_CONF_CM" -n $SLURM_NS -o jsonpath='{.data.slurm\.conf}' > "$DUMP_DIR/slurm-k8s/slurm-conf.txt" 2>&1 || true
-kubectl get configmap -n $SLURM_NS -l app.kubernetes.io/component=topology -o yaml > "$DUMP_DIR/slurm-k8s/topology-conf.yaml" 2>&1 || true
+kubectl get configmap "${SLURM_RELEASE:-slurm}-topology-conf" -n $SLURM_NS -o yaml > "$DUMP_DIR/slurm-k8s/topology-conf.yaml" 2>&1 || true
 ```
 
 Drain annotations (reveals SUNK-initiated drains):

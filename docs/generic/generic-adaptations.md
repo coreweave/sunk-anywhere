@@ -82,15 +82,43 @@ Adjust IB device names and resource names to match your RDMA device plugin confi
 
 ## Topology Configuration
 
-On bare-metal, you can build a `topology.conf` reflecting your actual network fabric:
+SUNK 8.2 and later generate `topology.yaml` from Kubernetes Node labels (`compute.generateTopology`, default `true`). Up to 8.3 the operator reads only the CoreWeave topology labels, so off-CoreWeave no node carries them and the generated topology holds no nodes. Jobs still run (the chart default is `TopologyParam: TopoOptional`), but Slurm places them without any knowledge of your fabric.
+
+From SUNK 8.4.0, `compute.topologyLabels` names the Node labels to build the topology from:
 
 ```yaml
-slurmConfig:
-  TopologyPlugin: topology/tree
-  TopologyParam: SwitchMaxLinks=256
+compute:
+  topologyLabels:
+    # Switch levels for topology/tree, top level first (1 to 3 label keys)
+    tree:
+      - topology.kubernetes.io/zone
+      - topology.example.com/rack
+    # One label key whose value names a node's block, for topology/block
+    block: topology.example.com/nvlink-domain
 ```
 
-Provide the topology.conf via ConfigMap or the chart's topology values.
+Label the nodes first, with whatever keys describe your fabric:
+
+```bash
+kubectl label node <node> topology.example.com/rack=rack-1
+```
+
+How the operator uses the labels:
+
+- A node that is missing one of the `tree` labels is left out of the tree. If no node carries a configured label, the operator logs `no nodes carry a configured topology label`.
+- Label values become Slurm switch and block names. Characters other than letters, digits, `_` and `-` are replaced with `-`, and a switch below the top level is named after every level down to it, joined with `.` (`zone-a`, then `zone-a.rack-1`).
+- Setting only `tree` or only `block` leaves the other on the CoreWeave labels.
+- `slurmConfig.TopologyPlugin` (`topology/tree`, `topology/block` or `topology/flat`) picks which generated topology is the default. The chart default is `topology/tree`.
+- Label or value changes reach Slurm when `slurmctld` reloads the file. The watch sidecar (`controller.watch.enabled`, on by default) does that; with it disabled, run `scontrol reconfigure`.
+- Changing the number of `tree` levels while the top-level switch names stay the same does not converge: Slurm does not turn a switch that holds nodes into a parent, so nodes stay on their previous switches.
+
+Check the result from the login pod:
+
+```bash
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- scontrol show topology
+```
+
+On SUNK 8.3 and earlier, or for a fabric the labels cannot describe, write the file yourself: set `compute.generateTopology: false` and supply `topology.yaml` through the ConfigMap named in `controller.etcConfigMap`.
 
 ## Shared Filesystem
 

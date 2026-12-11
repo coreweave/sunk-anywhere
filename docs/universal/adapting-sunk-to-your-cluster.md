@@ -197,9 +197,13 @@ you.
 These are real and the repo gives you a starting point or an example, but there
 is no automation and you own the outcome.
 
-- **Slurm topology.** `topology.conf` is not generated for you off-CoreWeave.
-  `docs/generic/generic-adaptations.md` shows the `TopologyPlugin: topology/tree`
-  values syntax; you write the topology to match your fabric.
+- **Slurm topology.** The operator generates `topology.yaml` from Node labels,
+  and up to SUNK 8.3 it reads only the CoreWeave labels, so off-CoreWeave the
+  generated topology holds no nodes. From SUNK 8.4.0, label your nodes and point
+  `compute.topologyLabels` at those labels; before that, set
+  `compute.generateTopology: false` and supply your own `topology.yaml`. See
+  [Topology Configuration](../generic/generic-adaptations.md#topology-configuration).
+  Either way, you decide which labels or file describe your fabric.
 - **Node health checks.** GPU health checks are available via GCM (opt-in, see
   [monitoring-guide.md](monitoring-guide.md)). General node health and
   remediation on CoreWeave is a platform service, not part of SUNK, so off-

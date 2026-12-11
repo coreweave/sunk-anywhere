@@ -376,6 +376,16 @@ See [security-model.md](security-model.md) for the full security model.
 
 Required for cgroup management on most managed Kubernetes providers. Without this, `slurmd` fails with "cgroup mountpoint does not align with cgroup root" because the cgroup hierarchy differs from what the container expects.
 
+```yaml
+  topologyLabels:
+    tree:
+      - topology.kubernetes.io/zone
+      - topology.example.com/rack
+    block: topology.example.com/nvlink-domain
+```
+
+Requires SUNK 8.4.0 or later; not set in the base or any overlay. The operator generates `topology.yaml` from Node labels (`compute.generateTopology`, default `true`) and, when `topologyLabels` is unset, reads only the CoreWeave topology labels, which nodes on other providers do not carry. `tree` lists the label keys of one to three switch levels, top level first; `block` is the single label key whose value names a node's block. See [Topology Configuration](../generic/generic-adaptations.md#topology-configuration) for naming rules, reload behaviour and the bring-your-own `topology.yaml` route.
+
 #### GPU driver workaround (s6 oneshot)
 
 This block is not in the base file; the GKE overlay ships it.

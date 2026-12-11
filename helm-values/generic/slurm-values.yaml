@@ -80,7 +80,15 @@ scheduler:
         # Map your GPU types to Slurm GRES names
         NVIDIA_A100: a100
 
-# Bare-metal topology configuration (if you have InfiniBand or custom fabric)
-# slurmConfig:
-#   TopologyPlugin: topology/tree
-#   TopologyParam: SwitchMaxLinks=256
+# Slurm topology from your own Node labels (requires SUNK 8.4.0 or later).
+# Label the nodes first, then name the label keys here. Without this the
+# generated topology.yaml holds no nodes off-CoreWeave.
+# See docs/generic/generic-adaptations.md#topology-configuration
+# compute:
+#   topologyLabels:
+#     # Switch levels for topology/tree, top level first (1 to 3 label keys)
+#     tree:
+#       - topology.kubernetes.io/zone
+#       - topology.example.com/rack
+#     # One label key whose value names a node's block, for topology/block
+#     block: topology.example.com/nvlink-domain
