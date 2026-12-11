@@ -77,7 +77,7 @@ nodegroup          cpu-workers                                 0.00       1.58  
 nodegroup          gpu-workers                                 0.00      14.17    spot
 eks-control-plane  cluster                                     2.40                EKS managed control plane
 nat-gateway        nat                                         1.08                eksctl default NAT gateway (1 AZ)
-nlb                slurm-login                                 0.54                Login service LoadBalancer
+nlb                slurm-login-users                           0.54                Login service LoadBalancer
 ebs                sunk/slurm PVCs (state + MySQL + Prom + Grafana)   0.17         assumes budget profile
 ----------------------------------------------------------------------------------------------------
 TOTAL                                                          8.80      22.55

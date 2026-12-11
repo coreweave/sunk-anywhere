@@ -93,9 +93,10 @@ spec:
   type: ClusterIP
   # EKS worker nodes do NOT forward queries to the cluster DNS (CoreDNS),
   # so kubelet-level NFS mounts cannot resolve svc.cluster.local names. We
-  # pin the ClusterIP so `global.volumes.nfs.server` in helm-values/eks/
-  # slurm-values.yaml can reference it by IP instead of DNS. Keep this value
-  # and the one in helm-values/eks/slurm-values.yaml in sync.
+  # pin the ClusterIP so the NFS volumes under `login.common.pod.volumes` and
+  # `compute.volumes` in helm-values/eks/slurm-values.yaml can reference it by
+  # IP instead of DNS. Keep this value and the ones in
+  # helm-values/eks/slurm-values.yaml in sync.
   clusterIP: 10.100.97.110
   ports:
     - name: nfs

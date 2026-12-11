@@ -271,9 +271,11 @@ Recommended dashboard panels:
 
 ## Step 4: Enable Scraping for Syncer Metrics
 
-The SUNK syncer exposes Slurm cluster metrics (node states, job counts, scheduler stats) on port 8080. The Helm chart's built-in `PodMonitor` targets Prometheus Operator, which may not be available on all providers. Create the appropriate scrape configuration for your monitoring stack.
+The SUNK syncer exposes Slurm cluster metrics (node states, job counts, scheduler stats) on port 8080. The 8.x charts have no PodMonitor toggle (the operator only creates VictoriaMetrics `VMPodScrape` objects itself, when that CRD is installed), so create the appropriate scrape configuration for your monitoring stack.
 
-The syncer runs in the Slurm namespace (`tenant-slurm`), not `monitoring`, so the scrape configuration must target that namespace.
+In 8.x the syncer is a per-cluster Deployment (`slurm-syncer`) in the Slurm namespace (`tenant-slurm`), not `monitoring` and not the operator namespace, so the scrape configuration must target that namespace.
+
+> The selector (`app.kubernetes.io/name: sunk-syncer`) and port name (`metrics`) below match the 8.x operator, but these scrape targets have not been verified end to end on a live 8.x cluster. Confirm with `kubectl get pods -n tenant-slurm -l app.kubernetes.io/name=sunk-syncer --show-labels` and the direct endpoint check in Step 6.
 
 ### Google Managed Prometheus (GKE)
 
@@ -344,7 +346,7 @@ In another terminal:
 curl -s http://localhost:8080/metrics | grep slurm_node_state
 
 # Should show lines like:
-# slurm_node_state{node="slurm-gpu-workers-000-000",partition="gpu",state="idle"} 1
+# slurm_node_state{node="slurm-gpu-workers-000-000",partition="gpu-workers",state="idle"} 1
 ```
 
 ### Generate job activity and verify job metrics
@@ -352,7 +354,7 @@ curl -s http://localhost:8080/metrics | grep slurm_node_state
 Submit a quick job to produce scheduler counters:
 
 ```bash
-kubectl exec -n tenant-slurm deploy/slurm-login -- srun --mem=100 hostname
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- srun --mem=100 hostname
 ```
 
 Then check job metrics:
@@ -428,4 +430,4 @@ For the full list, see the [SUNK syncer documentation](https://docs.coreweave.co
 | Scrape config created but no metrics appear | Label mismatch between scrape selector and DCGM pods | Verify `matchLabels` in your scrape config matches the DaemonSet pod labels exactly |
 | Grafana shows "No data" for GPU queries | Prometheus endpoint not reachable or misconfigured | Verify the datasource URL and test the query endpoint directly with curl |
 | Syncer metrics endpoint returns empty or connection refused | Syncer pod not running or port mismatch | Verify `kubectl get pods -n tenant-slurm -l app.kubernetes.io/name=sunk-syncer` shows Running, and the container exposes port 8080 |
-| `slurm_scheduler_jobs_submitted` stays at zero | No jobs have been submitted since Slurm started | Submit a test job: `kubectl exec -n tenant-slurm deploy/slurm-login -- srun --mem=100 hostname` |
+| `slurm_scheduler_jobs_submitted` stays at zero | No jobs have been submitted since Slurm started | Submit a test job: `kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- srun --mem=100 hostname` |

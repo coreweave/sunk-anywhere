@@ -3,6 +3,8 @@
 # SPDX-PackageName: sunk-anywhere
 
 # GMP PodMonitoring CRD to scrape SUNK Syncer metrics
+# NOTE: not validated on SUNK 8.x. The syncer metrics port and path below
+# have not been confirmed against the 8.x per-cluster syncer Deployment.
 apiVersion: monitoring.googleapis.com/v1
 kind: PodMonitoring
 metadata:

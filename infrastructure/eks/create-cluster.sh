@@ -99,7 +99,7 @@ parse_args() {
 }
 
 check_prerequisites() {
-    # Tool presence + helm repo setup live in infrastructure/eks/preflight.sh.
+    # Tool presence + SUNK chart access checks live in infrastructure/eks/preflight.sh.
     # Re-run it here so direct invocations of create-cluster.sh stay safe
     # without forcing the caller to remember two scripts.
     if ! bash "${SCRIPT_DIR}/preflight.sh" >/dev/null 2>&1; then

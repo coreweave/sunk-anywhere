@@ -29,7 +29,7 @@ explicitly.
 3. **In-cluster Grafana + GCM GPU health checks** — kube-prometheus-stack and Node Problem Detector with 6 GPU checks. Default: ON. Opt out: `--skip-monitoring`, `--skip-gcm`.
 4. **Default local user + SSH key** — caller's SSH key, slurmdbd association so `sbatch` works immediately. Default: ON. Opt out: `--skip-user-provisioning`.
 5. **Shared `/home` backend** — pick one: in-cluster NFS (~$8/mo, single-AZ, demo) **or** EFS (~$30/mo, multi-AZ, production).
-6. **Layer-on later (opt-in only)** — LDAP multi-user via `configure-sunk-user-auth` (OpenLDAP) or `configure-sunk-authentik-sssd` (authentik+sssd); SkyPilot via `connect-skypilot-to-sunk`.
+6. **Layer-on later (opt-in only)** - directory users via `configure-sunk-user-auth` (nsscache with LDAP or SCIM); SkyPilot via `connect-skypilot-to-sunk`.
 
 ## Default contents (everything; opt out per flag)
 
@@ -92,7 +92,7 @@ Rules:
 |------|---------|
 | `aws` CLI v2 | authenticated to the target account; region set |
 | `eksctl` | cluster creation (`brew install eksctl`) |
-| `helm` 3 | chart install (repo added by the Step 0 preflight; no manual `helm repo add` needed) |
+| `helm` 3 | chart install (charts are pulled from `oci://sunk.cwcr.io/charts`; Step 0 logs Helm in to the registry) |
 | `kubectl` | cluster access |
 | `jq` | pipeline glue in the scripts |
 
@@ -120,10 +120,17 @@ own the real logic; the skill orchestrates order and gates.
 
 ### 0. Preflight
 
-Confirm CLIs are on PATH and register the `coreweave` Helm repo so step 5
-finds `coreweave/sunk` and `coreweave/slurm`. Idempotent; safe to re-run.
+Confirm CLIs are on PATH and log Helm in to the SUNK chart registry so step 5
+can pull `oci://sunk.cwcr.io/charts/sunk` and `oci://sunk.cwcr.io/charts/slurm`.
+The charts and the SUNK operator image are licensed; log in with a CoreWeave
+API access token (the token is the password, the token's email is the
+username; see https://docs.coreweave.com/products/sunk/sunk_anywhere/get-started).
+Idempotent; safe to re-run.
 
 ```bash
+echo "[API-ACCESS-TOKEN]" | helm registry login sunk.cwcr.io \
+  --username [EMAIL] --password-stdin
+
 bash infrastructure/eks/preflight.sh
 ```
 
@@ -158,8 +165,8 @@ infrastructure/eks/setup-irsa.sh
 ### 3. Install cluster controllers
 
 `infrastructure/eks/install-controllers.sh` installs
-`cert-manager` (cluster-scoped, **not** via the SUNK subchart — the EKS
-`sunk-values.yaml` sets `cert-manager.enabled: false` for this reason), the
+`cert-manager` (cluster-scoped; the 8.x sunk chart does not bundle
+cert-manager, and MOCO needs it), the
 AWS Load Balancer Controller, and the EBS CSI driver (if not auto-installed by
 eksctl).
 
@@ -202,6 +209,15 @@ kubectl create namespace moco-system
 kubectl create namespace cert-manager
 kubectl create namespace monitoring
 
+# Pull secret for the SUNK operator image (operator, syncer, scheduler), in
+# each namespace a chart is installed into. Same credentials as Step 0.
+for ns in sunk tenant-slurm; do
+  kubectl create secret docker-registry sunk-registry --namespace "$ns" \
+    --docker-server=sunk.cwcr.io \
+    --docker-username=[EMAIL] \
+    --docker-password=[API-ACCESS-TOKEN]
+done
+
 # NOTE: On EKS we do NOT apply the universal seccomp-installer DaemonSet.
 # helm-values/eks/slurm-values.yaml overrides compute.pyxis.podSecurityContext
 # and appArmorProfile so pyxis runs unconstrained under the already-privileged
@@ -214,19 +230,29 @@ echo "  slurmd runs with privileged: true + SYS_NICE/SYS_ADMIN/SYS_PTRACE/SYSLOG
 echo "  Forced by AL2023 kubelet cgroup-namespace=host (cells 3a-3g evidence)."
 echo "  See docs/universal/security-model.md for the per-cloud posture matrix."
 
-helm install sunk coreweave/sunk -n sunk \
+helm install sunk oci://sunk.cwcr.io/charts/sunk --version 8.3.0 -n sunk \
   -f helm-values/base/sunk-values.yaml \
   -f helm-values/eks/sunk-values.yaml
-helm install slurm coreweave/slurm -n tenant-slurm \
+helm install slurm oci://sunk.cwcr.io/charts/slurm --version 8.3.0 -n tenant-slurm \
   -f helm-values/base/slurm-values.yaml \
   -f helm-values/eks/slurm-values.yaml
+
+# The operator builds the cluster. Re-run until READY shows `Ready`.
+kubectl get slurmcluster -n tenant-slurm
 ```
 
-**Expected transient state:** the syncer and scheduler pods will show
-`CreateContainerConfigError` for 2-3 minutes while `slurm-secret-job`
-generates the JWT / auth secrets. This is normal. **Do not delete or restart
-pods during this window** — it only extends the outage. `kubectl get pod -n tenant-slurm -w`
-should show them transition to `Running` once the secret materializes.
+In 8.x the slurm chart renders one `SlurmCluster` (named after the Helm
+release, `slurm`) plus the compute `NodeSet`s, and the SUNK operator builds
+the rest. `kubectl get slurmcluster -n tenant-slurm` shows per-component
+readiness and moves from `Bootstrapping` to `Ready` in a few minutes.
+
+**Expected transient state:** the `slurm-syncer`, `slurm-scheduler` and
+`slurm-hooksapi` pods will show `CreateContainerConfigError`
+(`secret "slurm-syncer" not found`) for a few minutes while the operator's
+`slurm-jwt-secret-job-<id>` pod creates the `slurm-syncer` Secret. This is
+normal. **Do not delete or restart pods during this window**: it only extends
+the outage. `kubectl get pod -n tenant-slurm -w` should show them transition
+to `Running` once the secret materializes.
 
 **Image-pull timing (normal):** On freshly created `m5.large` nodes,
 first-time pulls of `ghcr.io/coreweave/slurm-containers/*` images
@@ -254,16 +280,23 @@ GPU step entirely, pass `--skip-gpu` to the orchestrator and ensure
 default profile; leaving a GPU node running 24/7 still pushes hard on the
 $50/day ceiling.
 
-### 6.5. Patch gres.conf + system tolerations (mandatory when GPU enabled)
+### 6.5. Patch gres.conf + system tolerations (GPU enabled; gres half not verified on SUNK 8.x)
 
-The slurm-controller image on EKS is built without nvml, so the chart's
-default `gres.conf: AutoDetect=nvml` causes `slurmd` to drop the explicit
+> **Not verified on SUNK 8.x.** The gres.conf half of this step predates the
+> 8.x charts. In 8.x the `slurm-slurm-conf` ConfigMap is operator-managed, so
+> a manual gres.conf patch is expected to be reverted by the operator, and the
+> 8.x replacement procedure has not been tested here. Check first whether the
+> GPU node registers on its own (`sinfo` shows it `idle`); treat the gres
+> patch as unconfirmed. The system-toleration half still applies.
+
+The original problem: when the Slurm image is built without nvml, a
+`gres.conf` of `AutoDetect=nvml` causes `slurmd` to drop the explicit
 File= directive (`Ignoring file-less GPU gpu:l4 from final GRES list`)
 and the GPU node lands in `INVALID_REG`. `sunk-post-upgrade.sh` rewrites
 gres.conf with `AutoDetect=off` + `NodeName=... Type=l4 File=/dev/nvidia0`,
 restarts the GPU pod, resumes the node, and re-applies system DaemonSet
-tolerations for the SUNK lock taint. **Run it after every helm install
-and every helm upgrade of the slurm chart.**
+tolerations for the SUNK lock taint. Run it after every helm install
+and every helm upgrade of the slurm chart.
 
 ```bash
 bash infrastructure/eks/sunk-post-upgrade.sh
@@ -370,22 +403,22 @@ order; if any fails, stop and diagnose before moving on.
 #    + chart replicas=1). If you want more, scale both sides in lockstep:
 #      eksctl scale nodegroup --cluster=sunk-eks --name=cpu-workers --nodes=2 \
 #        --nodes-max=3 --profile your-aws-profile
-#      helm upgrade slurm coreweave/slurm --reuse-values \
+#      helm upgrade slurm oci://sunk.cwcr.io/charts/slurm --version 8.3.0 --reuse-values \
 #        --set compute.nodes.cpu-workers.replicas=2 -n tenant-slurm
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- sinfo
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- sinfo
 
 # 2. Minimal job completes on the CPU worker (default profile already has
 #    one running; no "bring replicas up briefly" step needed).
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- srun --mem=100 hostname
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- srun --mem=100 hostname
 
 # 3. Multi-node job (requires replicas>=2; see step 1 to scale up).
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- srun -N2 --mem=100 hostname
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- srun -N2 --mem=100 hostname
 
 # 4. GPU job runs (SKIP if CPU-only fallback is in effect).
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- srun --gres=gpu:1 nvidia-smi
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- srun --gres=gpu:1 nvidia-smi
 
 # 5. Shared /home round-trip: write from login, read from a compute-srun shell.
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   bash -c 'echo hello > /home/verify.txt && srun cat /home/verify.txt'
 
 # 6. Syncer is publishing metrics and has no reconcile errors.

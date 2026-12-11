@@ -2,21 +2,39 @@
 
 > **Note:** Provider-specific values (storage classes, node labels, node affinity, GPU driver paths) are documented in each provider's deployment guide and adaptations doc. This reference covers the universal settings.
 
-This document annotates every setting in the three values files under `helm-values/` and explains why each differs from the chart defaults. Customization recipes at the end cover the most common changes.
+This document annotates every setting in the base values files under `helm-values/base/` (plus the GCM values in the provider directories) and explains why each differs from the chart and operator defaults. Customization recipes at the end cover the most common changes.
+
+It describes the SUNK 8.x chart layout. In 8.x the `slurm` chart renders one `SlurmCluster` resource plus one `NodeSet` per compute node group, and the SUNK operator builds everything else from them. Two consequences run through this whole reference:
+
+- A value you leave unset takes the **operator default**, not a chart default.
+- The Slurm cluster name is the Helm release name (`slurm` in the deployment guides), and resource names are derived from it (`slurm-controller`, `slurm-login-users`, `slurm-cpu-workers`).
 
 ## Files Overview
 
 | File | Chart | Namespace | Purpose |
 |------|-------|-----------|---------|
-| `sunk-values.yaml` | `coreweave/sunk` | `sunk` | SUNK operator, syncer, pod scheduler |
-| `slurm-values.yaml` | `coreweave/slurm` | `tenant-slurm` | Slurm controller, accounting, login, compute, REST API, nsscache |
-| `gcm-values.yaml` | `coreweave/gcm` | `tenant-slurm` | GPU health checks via GCM (GPU Cluster Monitoring) |
+| `sunk-values.yaml` | `oci://sunk.cwcr.io/charts/sunk` | `sunk` | SUNK operator, CRDs, optional NVIDIA device plugin |
+| `slurm-values.yaml` | `oci://sunk.cwcr.io/charts/slurm` | `tenant-slurm` | Slurm controller, accounting, database, login, compute, partitions, REST API, syncer, pod scheduler, nsscache |
+| `gcm-values.yaml` | `oci://ghcr.io/facebookresearch/charts/gcm` | `tenant-slurm` | GPU health checks via GCM (GPU Cluster Monitoring) |
 
-Install order matters: `sunk` first, then `slurm`, then `gcm`. The SUNK operator must be running before the Slurm chart installs compute pods.
+Each chart is installed with the base file plus a provider overlay: `-f helm-values/base/<file> -f helm-values/<provider>/<file>`. The `sunk` and `slurm` charts are published at the same version as the SUNK release (for example `8.3.0`).
+
+Install order matters: `sunk` first, then `slurm`, then `gcm`. The SUNK operator must be running before the Slurm chart is installed, because the operator is what turns the `SlurmCluster` and `NodeSet` resources into pods.
 
 ---
 
 ## sunk-values.yaml (SUNK Operator)
+
+In 8.x the `sunk` chart holds only cluster-wide pieces: the operator, its CRDs (`slurmclusters`, `nodesets`, `nodeslices`), the optional NVIDIA device plugin and the optional MOCO operator. The syncer and scheduler are per-cluster and are configured in the Slurm chart.
+
+### imagePullSecrets
+
+```yaml
+imagePullSecrets:
+  - name: sunk-registry
+```
+
+**Required for non-CoreWeave deployments.** The operator image is pulled from `sunk.cwcr.io`, which needs credentials. Create the `sunk-registry` secret in the operator namespace before installing (see your provider's deployment guide).
 
 ### nvidia-device-plugin
 
@@ -25,12 +43,19 @@ nvidia-device-plugin:
   enabled: false
 ```
 
-Most managed Kubernetes providers auto-install their own NVIDIA device plugin on GPU node pools. The chart-bundled plugin conflicts with it (duplicate `nvidia.com/gpu` resources). On bare-metal, you may want to enable this or install the plugin separately.
+Most managed Kubernetes providers auto-install their own NVIDIA device plugin on GPU node pools. The chart-bundled plugin conflicts with it (duplicate `nvidia.com/gpu` resources). On bare-metal, you may want to enable this or install the plugin separately (the generic overlay sets `enabled: true`).
 
 ### operator
 
 ```yaml
 operator:
+  image:
+    repository: sunk.cwcr.io/operator
+```
+
+**Required for non-CoreWeave deployments.** The chart default points at a CoreWeave-internal registry. The tag is left unset so it follows the chart version.
+
+```yaml
   resources:
     requests:
       cpu: 250m
@@ -62,46 +87,9 @@ The lock taint. Without this, the operator pod gets evicted when compute pods jo
                   - <cpu-pool-name>
 ```
 
-Pins the operator to the CPU node pool. Update the label key and value to match your provider's node pool labeling convention.
+Pins the operator to the CPU node pool. This block lives in the provider overlay, not the base file. It is needed because the chart default requires the node label `node.coreweave.cloud/class=cpu`, which only exists on CoreWeave. Update the label key and value to match your provider's node pool labeling convention.
 
-```yaml
-  podMonitor:
-    enabled: false
-  vmPodScrape:
-    enabled: false
-```
-
-Disable these if your cluster does not have Prometheus Operator or VictoriaMetrics Operator CRDs installed. Leaving them enabled produces `CRD not found` errors during install.
-
-### syncer
-
-```yaml
-syncer:
-  resources:
-    requests:
-      cpu: 100m
-      memory: 128Mi
-    limits:
-      memory: 512Mi
-  podMonitor:
-    enabled: false
-  vmPodScrape:
-    enabled: false
-```
-
-Same reasoning as operator: reduced resources for smaller nodes, monitoring CRDs disabled if not available.
-
-### scheduler
-
-```yaml
-scheduler:
-  podMonitor:
-    enabled: false
-  vmPodScrape:
-    enabled: false
-```
-
-Monitoring CRDs disabled. The scheduler's other settings are configured in the Slurm chart.
+There are no `podMonitor` or `vmPodScrape` toggles in the 8.x chart. The operator creates `VMPodScrape` objects itself when that CRD is installed in the cluster.
 
 ### moco
 
@@ -116,16 +104,233 @@ MOCO is installed as a standalone chart before SUNK. Disabling it here avoids du
 
 ## slurm-values.yaml (Slurm Chart)
 
-This is the largest values file. It configures every Slurm daemon, compute nodes, networking, storage, and user provisioning.
+This is the largest values file. It configures every Slurm daemon, compute nodes, partitions, networking, storage, and user provisioning.
 
-### global
+### slurmCluster.spec
+
+Cluster-wide settings that apply to every control plane component (controller, accounting, REST API, syncer, scheduler). There are no per-component `affinity`, `tolerations` or `priorityClassName` values in 8.x; these are the only knobs.
 
 ```yaml
-global:
-  cks: false
+slurmCluster:
+  spec:
+    affinity: null
 ```
 
-**Required for non-CoreWeave deployments.** Controls which container registry images are pulled from. When `false`, all images use their `repository` field (public GHCR). When `true`, images are pulled from CoreWeave's internal registry.
+**Required for non-CoreWeave deployments.** The chart default schedules the control plane only onto nodes labeled `node.coreweave.cloud/class=cpu`. The base file clears it, and each provider overlay sets one full affinity object for the whole control plane:
+
+```yaml
+slurmCluster:
+  spec:
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: <provider-node-pool-label>
+                  operator: In
+                  values:
+                    - <cpu-pool-name>
+```
+
+Login pods do not inherit this affinity (see [login](#login)), and the MOCO MySQL pod placement is operator-managed.
+
+```yaml
+    tolerations:
+      - key: sunk.coreweave.com/lock
+        operator: Exists
+        effect: NoExecute
+```
+
+One lock taint toleration list for the whole control plane. See [architecture.md](architecture.md#the-lock-taint).
+
+```yaml
+    sunkImage:
+      repository: sunk.cwcr.io/operator
+    imagePullSecrets:
+      - name: sunk-registry
+```
+
+**Required for non-CoreWeave deployments.** The syncer and scheduler run the SUNK operator image, which defaults to a CoreWeave-internal registry. `imagePullSecrets` covers the control plane and the compute NodeSet pods; login pods do not use it. Create the `sunk-registry` secret in the Slurm namespace as well as the operator namespace.
+
+Settings the base file leaves unset on purpose:
+
+| Key | Default when unset |
+|-----|--------------------|
+| `slurmCluster.spec.slurmImage.{repository,tag}` | `ghcr.io/coreweave/slurm-containers/controller` (public) at the Slurm version this chart release pairs with, on Ubuntu 24.04. Set it only if you mirror the images |
+| `slurmCluster.spec.priorityClassName` | `sunk-control-plane` |
+| `slurmCluster.spec.protocolVersion` | Not set by the kit. 8.x accepts `25_05` and `25_11` |
+
+The Slurm cluster name is not a value: it is the Helm release name.
+
+### controller
+
+```yaml
+controller:
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+```
+
+The Slurm controller daemon (`slurmctld`). Runs as the Deployment `slurm-controller` with containers `slurmctld`, `munged` and `watch`. The image is not pinned here; it comes from `slurmCluster.spec.slurmImage`.
+
+The controller is the most resource-intensive control plane component. For clusters with more than a few hundred jobs in flight, increase the memory limit.
+
+```yaml
+  stateVolume:
+    storageClassName: null
+    size: 5Gi
+```
+
+Persistent volume for Slurm state (job queue, node state), created as the PVC `slurm-slurmctld-state`. The base leaves `storageClassName` unset so Kubernetes uses the cluster default StorageClass; provider overlays set it explicitly (`<provider-storage-class>`). If your cluster has no default StorageClass and you do not set one, the PVC stays Pending.
+
+### rest
+
+```yaml
+rest:
+  enabled: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+```
+
+The Slurm REST API (`slurmrestd`), deployed as the Deployment and Service `slurm-restd`. It is rendered only when `enabled` is explicitly `true`. Lower resource requirements because it proxies requests to `slurmctld`.
+
+### accounting
+
+```yaml
+accounting:
+  database:
+    backend: moco
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+```
+
+The Slurm accounting daemon (`slurmdbd`), deployed as the Deployment `slurm-accounting`.
+
+`accounting.database.backend` selects where accounting data lives. The accepted values are `moco`, `cwdb` and `external`. **Always write it out**: `cwdb` is a CoreWeave-only operator, and the kit sets `moco` explicitly so the backend never falls back to it. `moco` needs the MOCO operator, which the deployment guides install from its own chart. For `external`, see [Use an external MySQL database](#use-an-external-mysql-database).
+
+### database.mysqlCluster
+
+```yaml
+database:
+  mysqlCluster:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 1Gi
+    persistence:
+      size: 5Gi
+```
+
+The MOCO `MySQLCluster` for Slurm accounting, used when `accounting.database.backend` is `moco`. The operator creates a `MySQLCluster` named `slurm`, which MOCO turns into the StatefulSet `moco-slurm` (pod `moco-slurm-0`, Services `moco-slurm-primary` and `moco-slurm-replica`, PVC `mysql-data-moco-slurm-0`). Resource requests are reduced for smaller node sizes.
+
+`persistence.storageClassName` is set in the provider overlays (`<provider-storage-class>`); when unset, Kubernetes uses the cluster default StorageClass. There is no affinity or node selector for the database pod: its placement is operator-managed.
+
+### login
+
+8.x creates login pods per POSIX group, not from a replica count.
+
+```yaml
+login:
+  groups:
+    - name: users
+      groupPods: true
+      userPods: false
+```
+
+Each entry in `login.groups` names a POSIX group:
+
+- `groupPods` (default `true`) creates one shared StatefulSet for the group, named `<release>-login-<group>`.
+- `userPods` (default `false`) creates one pod per member of the group. This needs nsscache.
+
+The kit declares the single group `users` with a shared pod, which works with nsscache disabled (local users). That gives the StatefulSet and Service `slurm-login-users`, and the pod `slurm-login-users-0` (container `sshd`). With `login.groups` empty there are no login pods at all. If you enable nsscache, use a group name that exists in your directory.
+
+```yaml
+  sshKeyVolume:
+    storageClassName: null
+    size: 1Gi
+    accessModes:
+      - ReadWriteOnce
+```
+
+Persists SSH host keys (PVC `slurm-ssh-host-keys`) so the login node keeps the same fingerprint across restarts. The operator default access mode is `ReadWriteMany`; `ReadWriteOnce` is enough for a single shared login pod and works on block-storage classes. Provider overlays set `storageClassName`.
+
+```yaml
+  common:
+    pod:
+      resources:
+        requests:
+          cpu: 250m
+          memory: 512Mi
+        limits:
+          memory: 2Gi
+      tolerations:
+        - key: sunk.coreweave.com/lock
+          operator: Exists
+          effect: NoExecute
+```
+
+Pod settings for every login pod live under `login.common.pod` (image, resources, env, volumes, volumeMounts, podSecurityContext, securityContext, affinity, tolerations). They can be overridden per kind under `login.groupPods` and `login.userPods`. The operator default is 4 CPU / 8Gi per login pod; the base reduces it for smaller nodes.
+
+Login pods do **not** inherit `slurmCluster.spec.affinity` or its tolerations, so the lock taint toleration is repeated here and each provider overlay sets `login.common.pod.affinity` to its CPU node label.
+
+```yaml
+      volumes:
+        - name: shared-home
+          nfs:
+            server: nfs-server.tenant-slurm.svc.cluster.local
+            path: /
+      volumeMounts:
+        - name: shared-home
+          mountPath: /home
+```
+
+Mounts the in-cluster NFS server as `/home` on the login pods. There is no global volume list in 8.x: the same volume is declared again under [compute](#compute) so that login and compute pods see the same `/home`. All user data, job scripts, and output land here.
+
+```yaml
+    service:
+      type: ClusterIP
+```
+
+Service settings live under `login.common.service` (type, externalTrafficPolicy, loadBalancerClass, loadBalancerSourceRanges, annotations, labels, additionalPorts). The operator default is `LoadBalancer` with `externalTrafficPolicy: Local`. The base sets `ClusterIP`, with `kubectl port-forward` as the safe default:
+
+```bash
+kubectl port-forward -n tenant-slurm svc/slurm-login-users 2222:22
+```
+
+To expose login externally, see [Expose login via LoadBalancer](#expose-login-via-loadbalancer) and your provider's adaptations doc for load balancer annotations.
+
+### compute
+
+The compute section configures Slurm worker nodes. Each entry under `compute.nodes` becomes a NodeSet named `<release>-<key>`. Partitions are declared separately (see [partitions](#partitions)).
+
+#### Top-level compute settings
+
+```yaml
+compute:
+  reservedMemory: "0"
+```
+
+Memory reserved from Slurm's perspective. The default is `4Gi`. On small nodes, subtracting 4 Gi makes `DefMemPerCPU` go negative, causing every job to be rejected with "Requested node configuration is not available."
+
+```yaml
+  cacheDropper:
+    enabled: false
+```
+
+The cache-dropper sidecar periodically drops OS page caches to improve job isolation. Not needed for development environments. `compute.cacheDropper.enabled` is the only cache-dropper key; there is no top-level toggle.
 
 ```yaml
   volumes:
@@ -138,171 +343,31 @@ global:
       mountPath: /home
 ```
 
-Mounts the in-cluster NFS server as `/home` on every Slurm pod (controller, login, compute). All user data, job scripts, and output land here.
-
-### clusterName
-
-```yaml
-clusterName: "my-sunk-cluster"
-```
-
-Identifies this Slurm cluster in accounting records and metrics labels. Change this to something meaningful for your environment.
-
-### controller
-
-```yaml
-controller:
-  image:
-    repository: ghcr.io/coreweave/slurm-containers/controller
-    tag: v25.05.3-coreweave.5-ubuntu22.04
-```
-
-The Slurm controller daemon (`slurmctld`). Runs as a StatefulSet with one replica.
-
-```yaml
-  resources:
-    requests:
-      cpu: 500m
-      memory: 1Gi
-    limits:
-      memory: 2Gi
-```
-
-The controller is the most resource-intensive control plane component. For clusters with more than a few hundred jobs in flight, increase the memory limit.
-
-```yaml
-  stateVolume:
-    storageClassName: <provider-storage-class>
-    size: 5Gi
-```
-
-Persistent volume for Slurm state (job queue, node state). Set `storageClassName` to a valid StorageClass for your provider. Without an explicit StorageClass, the PVC may stay Pending.
-
-```yaml
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: <provider-node-pool-label>
-                operator: In
-                values:
-                  - <cpu-pool-name>
-```
-
-Lock taint toleration and node pool affinity. This pattern repeats for every control plane component. The following all carry the same lock taint toleration and CPU node pool affinity (omitted from code blocks below for brevity): `rest`, `accounting`, `login`, `scheduler`, `syncer`, `secretJob`, `cleanupCompleting`, `nsscache`, and `moco`.
-
-### rest
-
-```yaml
-rest:
-  image:
-    repository: ghcr.io/coreweave/slurm-containers/controller
-    tag: v25.05.3-coreweave.5-ubuntu22.04
-  resources:
-    requests:
-      cpu: 100m
-      memory: 256Mi
-    limits:
-      memory: 512Mi
-```
-
-The Slurm REST API (`slurmrestd`). Uses the same image as the controller. Lower resource requirements because it proxies requests to `slurmctld`. Also carries lock taint toleration (see controller section above).
-
-### accounting
-
-```yaml
-accounting:
-  image:
-    repository: ghcr.io/coreweave/slurm-containers/controller
-    tag: v25.05.3-coreweave.5-ubuntu22.04
-  resources:
-    requests:
-      cpu: 100m
-      memory: 256Mi
-    limits:
-      memory: 512Mi
-```
-
-The Slurm accounting daemon (`slurmdbd`). Connects to the MOCO MySQL instance. Same image as controller. Carries lock taint toleration and CPU node pool affinity.
-
-### login
-
-```yaml
-login:
-  image:
-    repository: ghcr.io/coreweave/slurm-containers/controller-extras
-    tag: v25.05.3-coreweave.5-ubuntu22.04
-  replicas: 1
-```
-
-The login node. Uses the `controller-extras` image, which bundles SSH, Slurm client tools, and user-facing utilities. Resources are set to 250m CPU / 512Mi-1Gi memory. Carries lock taint toleration and CPU node pool affinity like all control plane components.
-
-```yaml
-  service:
-    type: ClusterIP
-    externalTrafficPolicy: ""
-```
-
-The chart default sets `externalTrafficPolicy: "Local"`, which is invalid for `ClusterIP` services and causes a Kubernetes API validation error. Setting it to empty string clears the field.
-
-To expose login externally, change `type` to `LoadBalancer` and set `externalTrafficPolicy: "Local"`. See your provider's adaptations doc for load balancer annotations.
-
-```yaml
-  sshKeyVolume:
-    storageClassName: <provider-storage-class>
-    size: 1Gi
-    accessModes:
-      - ReadWriteOnce
-```
-
-Persists SSH host keys so the login node keeps the same fingerprint across restarts.
-
-```yaml
-  loginController:
-    podMonitor:
-      enabled: false
-    vmPodScrape:
-      enabled: false
-  directoryCache:
-    podMonitor:
-      enabled: false
-    vmPodScrape:
-      enabled: false
-```
-
-Monitoring CRDs disabled (enable if you have Prometheus/VictoriaMetrics operator installed).
-
-### compute
-
-The compute section configures Slurm worker nodes. Each entry under `compute.nodes` becomes a Slurm partition (NodeSet).
-
-#### Top-level compute settings
-
-```yaml
-compute:
-  reservedMemory: "0"
-```
-
-Memory reserved from Slurm's perspective. Chart default is `"4Gi"`. On small nodes, subtracting 4 Gi makes `DefMemPerCPU` go negative, causing every job to be rejected with "Requested node configuration is not available."
-
-```yaml
-  cacheDropper:
-    enabled: false
-```
-
-The cache-dropper sidecar periodically drops OS page caches to improve job isolation. Not needed for development environments.
+The same NFS `/home` volume the login pods mount, applied to every compute NodeSet.
 
 ```yaml
   pyxis:
-    enabled: false
+    enabled: true
 ```
 
-Pyxis/Enroot enables running containers inside Slurm jobs. Requires a seccomp profile (`profiles/enroot`) that may not exist on managed Kubernetes nodes.
+Pyxis/Enroot enables running containers inside Slurm jobs (`srun --container-image=...`). It is on by default in 8.x. When it is enabled and the profiles are left unset, the operator applies the `localhost/enroot` AppArmor profile and the `profiles/enroot` seccomp profile, which managed Kubernetes nodes do not ship. Provider overlays pick one of two paths:
+
+1. **Seccomp DaemonSet path** (the base default): apply `infrastructure/universal/seccomp-installer-daemonset.yaml` before installing the Slurm chart. On nodes without the `enroot` AppArmor profile (GKE COS) also set `pyxis.appArmorProfile: unconfined`.
+2. **Privileged-supersedes path** (EKS): set both profiles to unconfined.
+
+An empty string or `null` does **not** clear the profiles in 8.x; the operator falls back to its defaults. Set them explicitly:
+
+```yaml
+compute:
+  pyxis:
+    enabled: true
+    appArmorProfile: unconfined
+    podSecurityContext:
+      seccompProfile:
+        type: Unconfined
+```
+
+See [security-model.md](security-model.md) for the full security model.
 
 ```yaml
   securityContext:
@@ -313,10 +378,14 @@ Required for cgroup management on most managed Kubernetes providers. Without thi
 
 #### GPU driver workaround (s6 oneshot)
 
+This block is not in the base file; the GKE overlay ships it.
+
 ```yaml
   s6:
     nvidia-setup:
       type: oneshot
+      timeoutUp: 0
+      timeoutDown: 0
       script: |
         #!/usr/bin/env bash
         if [ -d /usr/local/nvidia/lib64 ]; then
@@ -330,15 +399,14 @@ Some providers mount NVIDIA drivers after container startup, leaving the `ldconf
 
 The script runs once at container boot via the s6 init system, before `slurmd` starts.
 
+8.x validates s6 entries: a `script` oneshot must set `timeoutUp`, longruns need a timeout, an entry sets exactly one of `script` or `packages`, and service ordering uses `depends:`.
+
 #### Node groups
 
 ```yaml
   nodes:
     cpu-workers:
       enabled: true
-      image:
-        repository: ghcr.io/coreweave/slurm-containers/controller-extras
-        tag: v25.05.3-coreweave.5-ubuntu22.04
       replicas: 2
       resources:
         requests:
@@ -346,25 +414,31 @@ The script runs once at container boot via the s6 init system, before `slurmd` s
           memory: 256Mi
         limits:
           memory: 512Mi
-      nodeSelector:
-        <provider-node-pool-label>: <cpu-pool-name>
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/os
+                    operator: In
+                    values:
+                      - linux
       tolerations: []
 ```
 
-CPU compute nodes. `tolerations: []` is intentional: it clears the chart's default tolerations (CoreWeave-specific) that do not exist on non-CoreWeave clusters. Both `nodeSelector` and a matching `nodeAffinity` pin pods to the CPU pool (the affinity block is omitted here for brevity but present in the values file).
+CPU compute nodes, rendered as the NodeSet `slurm-cpu-workers`. Things to know:
 
-Each replica becomes a Slurm node (e.g., `slurm-cpu-workers-0`, `slurm-cpu-workers-1`). The node's resources are constrained by the container limits, not the underlying VM.
+- **`affinity` is required.** A NodeSet without a node affinity is rejected ("either nodeSelector or nodeAffinity must be set"). The base term matches every Linux node; provider overlays replace `nodeSelectorTerms` with the CPU node pool label. The chart does not read `nodeSelector` under `compute.nodes`.
+- The image is not pinned. It defaults to `ghcr.io/coreweave/slurm-containers/controller-extras` at the chart's Slurm version.
+- Do not add a `definitions:` list outside CoreWeave. Any NodeSet that names a definition is merged onto the chart's `base` definition, which requires the node label `node.coreweave.cloud/state=production` and leaves the pods Pending.
+
+Each replica becomes a Slurm node, with pod names like `slurm-cpu-workers-000-015` (containers `slurmd` and `munged`). The node's resources are constrained by the container limits, not the underlying VM.
 
 ```yaml
     gpu-workers:
       enabled: true
       replicas: 1
-      gresGpu: "l4:1"
-      env:
-        - name: LD_LIBRARY_PATH
-          value: "/usr/local/nvidia/lib64"
-        - name: PATH
-          value: "/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      gresGpu: ""
       resources:
         requests:
           cpu: 250m
@@ -373,79 +447,70 @@ Each replica becomes a Slurm node (e.g., `slurm-cpu-workers-0`, `slurm-cpu-worke
         limits:
           memory: 512Mi
           nvidia.com/gpu: "1"
-      nodeSelector:
-        <provider-node-pool-label>: <gpu-pool-name>
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/os
+                    operator: In
+                    values:
+                      - linux
       tolerations:
         - key: nvidia.com/gpu
           operator: Exists
           effect: NoSchedule
 ```
 
-GPU compute nodes. Uses the same `controller-extras` image as CPU workers (omitted for brevity). Key differences from CPU nodes:
+GPU compute nodes, rendered as the NodeSet `slurm-gpu-workers`. Key differences from CPU nodes:
 
-- `gresGpu: "l4:1"` registers one L4 GPU as a Slurm GRES resource. Change the type and count to match your hardware (e.g., `h100:8`).
+- `gresGpu` is empty in the base and set by the provider overlay. For example `gresGpu: "l4:1"` registers one L4 GPU as a Slurm GRES resource. Change the type and count to match your hardware (e.g., `h100:8`).
 - `nvidia.com/gpu: "1"` in resource requests/limits ensures the Kubernetes scheduler places the pod on a GPU node and assigns it one GPU.
-- `LD_LIBRARY_PATH` and `PATH` env vars supplement the s6 oneshot script by making NVIDIA tools available to user jobs. Adjust the path if your provider mounts drivers elsewhere.
+- GPU NodeSets get the CUDA variant of the extras image, selected by `compute.cudaVersion` (operator default `13.0`).
 - The `nvidia.com/gpu` toleration allows scheduling onto GPU nodes that carry this taint by default.
-- `nodeSelector` and `nodeAffinity` (omitted for brevity) pin pods to the GPU pool.
+- Provider overlays replace the affinity term with the GPU node pool label.
+- Where the provider mounts drivers at a non-standard path, the overlay adds `LD_LIBRARY_PATH` and `PATH` env vars (the GKE overlay does) to supplement the s6 oneshot script by making NVIDIA tools available to user jobs.
 
-### moco (in Slurm chart)
-
-```yaml
-moco:
-  enabled: true
-  mysqlCluster:
-    resources:
-      requests:
-        cpu: 250m
-        memory: 512Mi
-      limits:
-        memory: 1Gi
-    persistence:
-      storageClassName: <provider-storage-class>
-      size: 5Gi
-```
-
-MOCO MySQL instance for Slurm accounting. Uses the same StorageClass as the controller state volume. Resource requests are reduced for smaller node sizes. Carries CPU node pool affinity to keep the database on CPU nodes.
-
-### mysql (legacy)
+### partitions
 
 ```yaml
-mysql:
-  enabled: false
+partitions:
+  auto:
+    enabled: false
+  cpu-workers:
+    enabled: true
+    feature: cpu-workers
+  gpu-workers:
+    enabled: true
+    feature: gpu-workers
 ```
 
-Disables the legacy Bitnami MySQL sub-chart. MOCO replaces it.
+Partitions are a top-level section in 8.x, separate from the node groups.
 
-### Disabled CoreWeave features
+- An `all` partition (the default, containing every node) always exists.
+- `partitions.auto.enabled` (operator default: enabled) creates one partition per NodeSet, named `<release>-<nodeset>` (for example `slurm-cpu-workers`).
+- The kit turns `auto` off and declares `cpu-workers` and `gpu-workers` itself, so partition names do not depend on the release name.
+
+Each named partition takes `enabled`, `feature`, `config` and `default`. `feature` selects the nodes: every NodeSet carries its own key as a feature. Slurm partition options go under `config`, for example in a provider overlay:
 
 ```yaml
-autoPartition:
-  enabled: false
-
-cacheDropper:
-  enabled: false
-
-sunkDevicePlugin:
-  enabled: false
-
-sunkScheduler:
-  enabled: false
+partitions:
+  cpu-workers:
+    config:
+      OverSubscribe: "FORCE:2"
 ```
-
-| Feature | Why disabled |
-|---------|-------------|
-| `autoPartition` | Auto-creates Slurm partitions from node labels. Depends on CoreWeave infrastructure |
-| `cacheDropper` | Top-level toggle. Same as `compute.cacheDropper` |
-| `sunkDevicePlugin` | CoreWeave's fork of the NVIDIA device plugin. Conflicts with most provider-installed plugins |
-| `sunkScheduler` | Depends on the SUNK device plugin |
 
 ### scheduler (pod scheduler)
 
 ```yaml
 scheduler:
   enabled: true
-  priorityClassName: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
   scope:
     type: namespace
     namespaces: []
@@ -453,85 +518,67 @@ scheduler:
     slurm:
       poolSize: 5
       usePersistentConnection: true
-      protocolVersion: "24_11"
     scheduler:
+      name: sunk
       gpuTypes:
         NVIDIA_L4: l4
       pollInterval: 10s
       terminationOffset: 5s
 ```
 
-The SUNK pod scheduler lets native Kubernetes pods be scheduled through Slurm (set `schedulerName: sunk-scheduler` on the pod spec). Resources are 100m CPU / 256Mi-512Mi memory. Carries lock taint toleration and CPU pool affinity.
+The SUNK pod scheduler lets native Kubernetes pods be scheduled through Slurm. It runs as the Deployment `slurm-scheduler` in the Slurm namespace and is placed by `slurmCluster.spec.affinity` and `slurmCluster.spec.tolerations`.
 
-- `scope.type: namespace` limits it to pods in specific namespaces. Empty `namespaces` list means the scheduler watches the release namespace only.
-- `config.slurm.protocolVersion: "24_11"` must match the Slurm version. For Slurm 25.05.x, use `"24_11"`.
+- `scope.type: namespace` limits it to pods in specific namespaces. The 8.x default is `cluster`, so the base sets it explicitly. Empty `namespaces` list means the scheduler watches the release namespace only.
+- `config.scheduler.name` is the name pods opt in with (`schedulerName: sunk` on the pod spec). When unset it defaults to `<release>-scheduler`.
 - `config.scheduler.gpuTypes` maps Kubernetes GPU resource names to Slurm GRES types. Add entries for each GPU type in your cluster.
 
 ### syncer
 
 ```yaml
 syncer:
-  enabled: true
   resources:
     requests:
       cpu: 100m
       memory: 128Mi
     limits:
-      memory: 256Mi
+      memory: 512Mi
 ```
 
-Bidirectional state sync between Slurm and Kubernetes. Reports Slurm node/job state as Kubernetes CRD status fields.
+Bidirectional state sync between Slurm and Kubernetes. Reports Slurm node/job state as Kubernetes CRD status fields. It runs as the Deployment `slurm-syncer` in the Slurm namespace and is always deployed in 8.x (there is no `enabled` flag).
 
-**Must be `enabled: true` for metrics export.** The syncer is the only component that exposes Prometheus metrics (port 8080) for Slurm cluster state. If disabled, no Slurm metrics flow to your monitoring stack, and dashboards will be empty. Keep this enabled unless you have a specific reason to disable it.
+The Secret `slurm-syncer` is created by a JWT job the operator runs itself (pod `slurm-jwt-secret-job-<id>`). Until it finishes, `slurm-syncer`, `slurm-scheduler` and `slurm-hooksapi` show `CreateContainerConfigError` (`secret "slurm-syncer" not found`). That is normal for the first few minutes of an install.
 
-### secretJob / cleanupCompleting
-
-```yaml
-secretJob:
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-
-cleanupCompleting:
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-```
-
-One-shot Kubernetes Jobs that run during install and job cleanup. Both need the lock taint toleration to run on shared nodes.
+See [monitoring-guide.md](monitoring-guide.md) for metrics.
 
 ### nsscache
 
 ```yaml
 nsscache:
-  enabled: true
+  enabled: false
   existingSecret: nsscache-ldap-credentials
-  cronJobSchedule: "* * * * *"
+  fetchInterval: 60
   sudoGroups:
     - slurm-admins
 ```
 
-LDAP-backed user provisioning. Runs as a CronJob every minute, pulling POSIX users/groups from OpenLDAP and writing them to `/etc/nsscache` inside every Slurm pod. Resources are 50m CPU / 64Mi-256Mi memory. Carries lock taint toleration.
+Directory-backed user provisioning. **Disabled in the base**: the kit provisions local users (see [user-provisioning.md](user-provisioning.md)). nsscache defaults to enabled in 8.x, so the explicit `enabled: false` matters. The remaining values are a ready-to-use LDAP configuration for when you turn it on.
 
-- `existingSecret` references a pre-created Kubernetes Secret with the LDAP bind password.
-- `sudoGroups` lists LDAP groups whose members get password-less `sudo` on all Slurm pods.
+When enabled, the operator runs nsscache as the Deployment `slurm-nsscache`, pulling POSIX users/groups from the directory every `fetchInterval` seconds, and generates `nsswitch.conf` itself. nsscache is the only source of directory users in 8.x (SCIM by default, or LDAP via `nsscacheConfig` with `source: ldap`); there is no SSSD integration.
+
+- `existingSecret` references a pre-created Kubernetes Secret in the Slurm namespace with the LDAP bind password (key `nsscache-ldap-password`).
+- `sudoGroups` lists directory groups whose members get password-less `sudo` on all Slurm pods.
 
 ```yaml
   nsscacheConfig:
     default:
       source: ldap
       cache: files
-      maps:
-        - passwd
-        - shadow
-        - group
+      maps: "passwd,shadow,group"
       timestamp_dir: /var/lib/nsscache
       ldap_uri: "ldap://openldap.tenant-slurm.svc.cluster.local:389"
       ldap_base: "dc=sunk,dc=local"
       ldap_bind_dn: "cn=readonly,dc=sunk,dc=local"
-      ldap_rfc2307bis: 0
+      ldap_rfc2307bis: "0"
       ldap_default_shell: "/bin/bash"
       ldap_scope: sub
       files_dir: /etc/nsscache
@@ -542,24 +589,16 @@ LDAP-backed user provisioning. Runs as a CronJob every minute, pulling POSIX use
       ldap_filter: "(objectClass=posixGroup)"
     shadow:
       ldap_filter: "(objectClass=shadowAccount)"
-  nsswitchConfig:
-    passwd:
-      - files
-      - cache
-    group:
-      - files
-      - cache
-    shadow: []
 ```
 
-Points at the in-cluster OpenLDAP instance deployed via `infrastructure/openldap.yaml`. Key settings:
+Points at the in-cluster OpenLDAP instance deployed via `infrastructure/universal/openldap.yaml`. Key settings:
 
-- `cache: files` and `files_dir: /etc/nsscache` write cached passwd/group/shadow data to flat files, which nsswitch reads via the `cache` source.
+- **Every value must be a string.** Quote numbers (`ldap_rfc2307bis: "0"`) and join lists with commas (`maps: "passwd,shadow,group"`).
+- `cache: files` and `files_dir: /etc/nsscache` write cached passwd/group/shadow data to flat files.
 - `maps` controls which POSIX databases are synced. `passwd`, `group`, and `shadow` cover user accounts, groups, and password aging.
-- `ldap_rfc2307bis: 0` uses classic RFC 2307 schema (not bis). Set to `1` if your LDAP uses `groupOfUniqueNames` instead of `posixGroup` with `memberUid`.
+- `ldap_rfc2307bis: "0"` uses classic RFC 2307 schema (not bis). Set to `"1"` if your LDAP uses `groupOfUniqueNames` instead of `posixGroup` with `memberUid`.
 - `ldap_scope: sub` searches the entire subtree under `ldap_base`.
 - Per-map `ldap_filter` sections narrow the LDAP query for each database.
-- `nsswitchConfig` controls `/etc/nsswitch.conf` inside pods. `files` is checked first (local accounts), then `cache` (LDAP-sourced data). `shadow: []` means shadow lookups fall back to system defaults.
 
 If using a different identity provider, update the `ldap_*` fields.
 
@@ -575,7 +614,7 @@ munge:
       memory: 256Mi
 ```
 
-Munge runs as a sidecar in every Slurm pod, providing shared-secret authentication between daemons. Reduced resources for smaller nodes.
+Munge runs as a sidecar (`munged`) in the Slurm pods, providing shared-secret authentication between daemons. Reduced resources for smaller nodes.
 
 ### slurmConfig
 
@@ -584,22 +623,26 @@ slurmConfig:
   DefMemPerCPU: 100
 ```
 
-Overrides the chart default of 4096 MB. On small nodes, the math may not work out. See your provider's deployment guide for the DefMemPerCPU formula and recommended values by machine type.
+`slurmConfig` entries pass through to `slurm.conf`. `DefMemPerCPU: 100` replaces the default of 4096 MB, which does not fit on small nodes. See your provider's deployment guide for the DefMemPerCPU formula and recommended values by machine type.
+
+`cgroup.conf` entries go under `slurmConfig.cgroupConfig`. `CgroupPlugin` defaults to `cgroup/v2` in 8.x.
+
+The generated ConfigMaps (`slurm-slurm-conf`, `slurm-cgroup-conf`, `slurm-sshd-conf` and the rest) are operator-managed: a manual edit is reverted by the operator. Change the values and run `helm upgrade` instead.
 
 ---
 
 ## gcm-values.yaml (GPU Cluster Monitoring)
 
-GCM provides GPU health checks that validate GPU functionality beyond what `nvidia-smi` reports.
+GCM provides GPU health checks that validate GPU functionality beyond what `nvidia-smi` reports. The values file lives in the provider directories (`helm-values/gke/gcm-values.yaml`, `helm-values/eks/gcm-values.yaml`); the GKE version is shown here.
 
 ```yaml
 healthChecks:
   enabled: true
-  cluster: my-sunk-cluster
+  cluster: slurm
   gpuCount: 1
 ```
 
-- `cluster` must match `clusterName` in slurm-values.yaml. Labels health check metrics with this cluster name.
+- `cluster` must match the Slurm cluster name, which in 8.x is the Helm release name of the Slurm chart (`slurm` in the deployment guides). Labels health check metrics with this cluster name.
 - `gpuCount` is the number of GPUs per node in the GPU pool. Set to match the GPU count in your `gresGpu` value.
 
 ```yaml
@@ -638,16 +681,21 @@ Some providers require a post-install patch to mount NVIDIA libraries at non-sta
 
 ### Change the cluster name
 
-Update in two places:
+The Slurm cluster name is the Helm release name of the Slurm chart, so it is chosen at install time and every resource name follows it (`<release>-controller`, `<release>-login-users`, and so on). Keep the GCM value in step with it:
+
+```bash
+helm upgrade --install production-slurm oci://sunk.cwcr.io/charts/slurm --version 8.3.0 -n tenant-slurm \
+  -f helm-values/base/slurm-values.yaml \
+  -f helm-values/<provider>/slurm-values.yaml
+```
 
 ```yaml
-# slurm-values.yaml
-clusterName: "production-slurm"
-
 # gcm-values.yaml
 healthChecks:
   cluster: production-slurm
 ```
+
+The commands and resource names in this repo's docs and scripts assume the release name `slurm`.
 
 ### Scale compute nodes
 
@@ -680,8 +728,15 @@ compute:
           nvidia.com/gpu: "8"        # was "1"
         limits:
           nvidia.com/gpu: "8"        # was "1"
-      nodeSelector:
-        <provider-node-pool-label>: <gpu-pool-name>
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: <provider-node-pool-label>
+                    operator: In
+                    values:
+                      - <gpu-pool-name>
 
 # Also update the pod scheduler GPU type map:
 scheduler:
@@ -700,38 +755,48 @@ healthChecks:
 For production, replace the in-cluster NFS with a managed service.
 
 1. Create the managed NFS instance in the same VPC/region as your Kubernetes cluster.
-2. Update `global.volumes` and `global.volumeMounts` in slurm-values.yaml:
+2. Update the `shared-home` volume in both places it is declared in slurm-values.yaml, `login.common.pod.volumes` and `compute.volumes`:
 
 ```yaml
-global:
+login:
+  common:
+    pod:
+      volumes:
+        - name: shared-home
+          nfs:
+            server: <NFS_IP_OR_HOSTNAME>
+            path: <SHARE_PATH>
+compute:
   volumes:
     - name: shared-home
       nfs:
         server: <NFS_IP_OR_HOSTNAME>
         path: <SHARE_PATH>
-  volumeMounts:
-    - name: shared-home
-      mountPath: /home
 ```
 
-3. Skip deploying `infrastructure/nfs-server.yaml`.
+   Helm replaces lists, so each `volumes` list in an overlay must be complete. The `volumeMounts` (`/home`) in the base file stay as they are.
+
+3. Skip deploying `infrastructure/universal/nfs-server.yaml`.
+
+If your shared storage is a PersistentVolumeClaim, the top-level `storage:` list is an alternative: each entry (`name`, `create`, `size`, `storageClassName`, `accessModes`, `mountPath`) is a PVC that the chart mounts into both login and compute pods.
 
 ### Expose login via LoadBalancer
 
 ```yaml
 # slurm-values.yaml
 login:
-  service:
-    type: LoadBalancer
-    externalTrafficPolicy: "Local"
+  common:
+    service:
+      type: LoadBalancer
+      externalTrafficPolicy: Local
 ```
 
-Add provider-specific load balancer annotations as needed. See your provider's adaptations doc.
+Add provider-specific load balancer annotations under `login.common.service.annotations` as needed. See your provider's adaptations doc.
 
 After install, get the external IP:
 
 ```bash
-kubectl get svc -n tenant-slurm slurm-login -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+kubectl get svc -n tenant-slurm slurm-login-users -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
 ```
 
 Then SSH in:
@@ -740,15 +805,23 @@ Then SSH in:
 ssh -p 22 <username>@<EXTERNAL_IP>
 ```
 
-### Increase login replicas
+### Add login pods
+
+There is no login replica count in 8.x. Login pods follow `login.groups`: add an entry for another shared pod, or set `userPods: true` to give each member of a group their own pod (this needs nsscache).
 
 ```yaml
 # slurm-values.yaml
 login:
-  replicas: 3    # was 1
+  groups:
+    - name: users
+      groupPods: true
+      userPods: false
+    - name: <another-group>
+      groupPods: true
+      userPods: false
 ```
 
-When using multiple replicas, the login service load-balances SSH connections across all replicas. All share the same `/home` via NFS.
+Each group gets its own StatefulSet and Service named `slurm-login-<group>`. All login pods share the same `/home` via NFS. The SSH host key volume is shared by every login pod, so with more than one login pod set `login.sshKeyVolume.accessModes` to `ReadWriteMany` on a StorageClass that supports it.
 
 ### Set production-appropriate DefMemPerCPU
 
@@ -763,14 +836,14 @@ Example for a node with 128 Gi allocatable memory and 32 vCPUs:
 ```yaml
 # slurm-values.yaml
 compute:
-  reservedMemory: "4Gi"        # restore chart default for production
+  reservedMemory: "4Gi"        # restore the default for production
 slurmConfig:
   DefMemPerCPU: 3800           # (128000 - 4096) / 32 = 3872, round down
 ```
 
 ### Add a new node group (partition)
 
-Add a new entry under `compute.nodes`:
+Add a new entry under `compute.nodes`, and a matching entry under `partitions` (the kit disables `partitions.auto`, so without it the new nodes are only in the `all` partition):
 
 ```yaml
 # slurm-values.yaml
@@ -782,9 +855,6 @@ compute:
       # ... existing ...
     highmem-workers:
       enabled: true
-      image:
-        repository: ghcr.io/coreweave/slurm-containers/controller-extras
-        tag: v25.05.3-coreweave.5-ubuntu22.04
       replicas: 2
       resources:
         requests:
@@ -792,8 +862,6 @@ compute:
           memory: 256Mi
         limits:
           memory: 1Gi
-      nodeSelector:
-        <provider-node-pool-label>: <highmem-pool-name>
       tolerations: []
       affinity:
         nodeAffinity:
@@ -804,21 +872,35 @@ compute:
                     operator: In
                     values:
                       - <highmem-pool-name>
+
+partitions:
+  highmem-workers:
+    enabled: true
+    feature: highmem-workers
 ```
 
 Then create the matching node pool in your provider.
 
-### Disable user provisioning (nsscache/LDAP)
+### Enable directory user provisioning (nsscache/LDAP)
 
-If managing users manually or via a different mechanism:
+nsscache is disabled in the base values, and users are added locally (see [user-provisioning.md](user-provisioning.md)). To sync users from LDAP instead:
+
+1. Deploy an LDAP server or point at your directory (`infrastructure/universal/openldap.yaml` is a starter).
+2. Create a Secret with key `nsscache-ldap-password` in the Slurm namespace, named to match `nsscache.existingSecret`.
+3. Enable nsscache and update the `ldap_uri`, `ldap_base` and `ldap_bind_dn` values:
 
 ```yaml
 # slurm-values.yaml
 nsscache:
-  enabled: false
+  enabled: true
+  nsscacheConfig:
+    default:
+      ldap_uri: "ldap://<LDAP_HOST>:389"
+      ldap_base: "<BASE_DN>"
+      ldap_bind_dn: "<BIND_DN>"
 ```
 
-You will need to add users manually inside the login and compute pods, or mount an alternative identity source.
+Make sure every name in `login.groups` is a group that exists in your directory.
 
 ### Use an external MySQL database
 
@@ -826,39 +908,17 @@ Replace MOCO with an external MySQL (e.g., managed cloud MySQL):
 
 ```yaml
 # slurm-values.yaml
-moco:
-  enabled: false
-mysql:
-  enabled: false
-
-# sunk-values.yaml
-moco:
-  enabled: false
+accounting:
+  database:
+    backend: external
+    storageHost: <MYSQL_HOST>
+    storageUser: <MYSQL_USER>
+    storageLoc: <DATABASE_NAME>
+    existingSecret: <SECRET_NAME>
 ```
 
-Then configure the accounting database connection in `slurmConfig` or via Slurm's `slurmdbd.conf` override. Refer to the Slurm chart documentation for the exact fields.
+`existingSecret` names a Kubernetes Secret in the Slurm namespace that holds the database password. The `database.mysqlCluster` values are not used with this backend. Refer to the Slurm chart's `values.yaml` for the full description of each field.
 
-### Enable monitoring with Prometheus Operator
+### Enable monitoring
 
-If you install Prometheus Operator or VictoriaMetrics on your cluster, re-enable the monitoring CRDs:
-
-```yaml
-# sunk-values.yaml
-operator:
-  podMonitor:
-    enabled: true
-  vmPodScrape:
-    enabled: true
-syncer:
-  podMonitor:
-    enabled: true
-
-# slurm-values.yaml
-login:
-  loginController:
-    podMonitor:
-      enabled: true
-  directoryCache:
-    podMonitor:
-      enabled: true
-```
+The 8.x charts have no `podMonitor` or `vmPodScrape` values to turn on. The operator creates `VMPodScrape` objects itself when the VictoriaMetrics Operator CRD is installed in the cluster. For scrape configuration with Prometheus Operator or a managed Prometheus, see [monitoring-guide.md](monitoring-guide.md).

@@ -162,34 +162,49 @@ sed "s/__EFS_FS_ID__/$(cat /tmp/sunk-efs-id)/g" \
 ## Step 6 — Install SUNK + Slurm
 
 The SUNK and Slurm charts are licensed. Reach out to CoreWeave at
-<sunk@coreweave.com> for access instructions, then substitute the repository
-URL you receive for `<COREWEAVE_HELM_REPO_URL>` below.
+<sunk@coreweave.com> for access. The charts and the SUNK operator image are
+pulled from the OCI registry `sunk.cwcr.io`: the password is your CoreWeave API
+access token and the username is the token's email. The base values reference
+the `sunk-registry` pull secret by name, so create it in the namespace before
+installing.
 
 ```bash
-helm repo add coreweave <COREWEAVE_HELM_REPO_URL>
-helm repo update
+# SUNK release to install (the sunk and slurm charts share one version)
+export SUNK_VERSION=8.3.0
 
-helm install sunk coreweave/sunk -n slurm --create-namespace \
+# Log in to the SUNK chart registry
+echo "[API-ACCESS-TOKEN]" | helm registry login sunk.cwcr.io --username [EMAIL] --password-stdin
+
+# Pull secret for the operator image (both charts install into `slurm`)
+kubectl create namespace slurm --dry-run=client -o yaml | kubectl apply -f -
+kubectl create secret docker-registry sunk-registry --namespace slurm \
+  --docker-server=sunk.cwcr.io --docker-username=[EMAIL] --docker-password=[API-ACCESS-TOKEN]
+
+helm upgrade --install sunk oci://sunk.cwcr.io/charts/sunk --version "$SUNK_VERSION" -n slurm \
   -f helm-values/base/sunk-values.yaml \
   -f helm-values/eks/sunk-values.yaml
 
-helm install slurm coreweave/slurm -n slurm \
+helm upgrade --install slurm oci://sunk.cwcr.io/charts/slurm --version "$SUNK_VERSION" -n slurm \
   -f helm-values/base/slurm-values.yaml \
   -f helm-values/eks/slurm-values.yaml
 ```
 
+The Helm release name is the Slurm cluster name: keep the release name `slurm`, because the resource names in this guide (`slurm-controller`, `slurm-login-users-0`, ...) derive from it. The slurm chart renders a `SlurmCluster` and one `NodeSet` per enabled `compute.nodes` entry; the SUNK operator builds the rest.
+
 > **Security note (required reading for compliance review):** the EKS overlay
 > runs `slurmd` privileged with `SYS_NICE`, `SYS_ADMIN`, `SYS_PTRACE`, `SYSLOG`
-> and disables the chart's AppArmor + seccomp profile references for pyxis.
+> and sets the pyxis AppArmor and seccomp profiles to unconfined.
 > This is **not optional** under current EKS AMI cgroup semantics. Full threat
 > model, rationale, and hardening knobs are in [../universal/security-model.md](../universal/security-model.md).
 > Read it before approving this deploy in a regulated environment.
 
-**Expected transient state:** the syncer and scheduler pods show `CreateContainerConfigError` for 2-3 minutes while `slurm-secret-job` generates the JWT and auth secrets. This is NORMAL. Do not delete or restart pods during this window; that only extends the outage. Watch for the transition:
+**Expected transient state:** the `slurm-syncer`, `slurm-scheduler` and `slurm-hooksapi` pods show `CreateContainerConfigError` (`secret "slurm-syncer" not found`) for a few minutes until the operator's `slurm-jwt-secret-job` pod creates the `slurm-syncer` Secret. This is NORMAL. Do not delete or restart pods during this window; that only extends the outage. Watch for the transition:
 
 ```bash
-kubectl get pods -n slurm -w
-# Wait for slurm-secret-job Completed, then scheduler/syncer should reach Running
+kubectl get slurmcluster -n slurm -w
+# READY moves from Bootstrapping to Ready
+kubectl get pods -n slurm
+# The slurm-jwt-secret-job pod completes, then syncer/scheduler/hooksapi reach Running
 ```
 
 ---
@@ -232,19 +247,19 @@ The underlying script is `infrastructure/eks/patch-eks-tolerations.sh`. It patch
 
 ```bash
 # 1. Partitions and nodes report as idle
-kubectl exec -n slurm slurm-login-0 -c sshd -- sinfo
+kubectl exec -n slurm slurm-login-users-0 -c sshd -- sinfo
 
 # 2. Minimal CPU job
-kubectl exec -n slurm slurm-login-0 -c sshd -- srun --mem=100 hostname
+kubectl exec -n slurm slurm-login-users-0 -c sshd -- srun --mem=100 hostname
 
 # 3. Multi-node CPU job
-kubectl exec -n slurm slurm-login-0 -c sshd -- srun -N2 --mem=100 hostname
+kubectl exec -n slurm slurm-login-users-0 -c sshd -- srun -N2 --mem=100 hostname
 
 # 4. GPU job (skip if CPU-only fallback is in effect)
-kubectl exec -n slurm slurm-login-0 -c sshd -- srun --gres=gpu:1 nvidia-smi
+kubectl exec -n slurm slurm-login-users-0 -c sshd -- srun --gres=gpu:1 nvidia-smi
 
 # 5. Shared /home round-trip
-kubectl exec -n slurm slurm-login-0 -c sshd -- \
+kubectl exec -n slurm slurm-login-users-0 -c sshd -- \
   bash -c 'echo hello > /home/verify.txt && srun cat /home/verify.txt'
 
 # 6. Syncer has no reconcile errors
@@ -268,7 +283,7 @@ up once, then give your users the hostname.
 ### 1. Get the NLB hostname
 
 ```bash
-HOST=$(kubectl get svc -n tenant-slurm slurm-login \
+HOST=$(kubectl get svc -n tenant-slurm slurm-login-users \
   -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
 echo "$HOST"
 # abc123xyz.elb.us-east-1.amazonaws.com
@@ -305,7 +320,7 @@ fast path:
 
 ```bash
 USERNAME="$USER"
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- bash -c "
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- bash -c "
   id $USERNAME >/dev/null 2>&1 || useradd -u 1001 -g 1001 -m -s /bin/bash $USERNAME || \
     (groupadd -g 1001 $USERNAME && useradd -u 1001 -g 1001 -m -s /bin/bash $USERNAME)
   install -d -o $USERNAME -g 1001 -m 0700 /home/$USERNAME/.ssh
@@ -328,7 +343,7 @@ If you see `Permission denied (publickey)`, verify the key you passed with
 `-i` matches what ended up in `/home/$USERNAME/.ssh/authorized_keys`:
 
 ```bash
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   cat /home/$USERNAME/.ssh/authorized_keys
 ```
 

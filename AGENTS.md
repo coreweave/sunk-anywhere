@@ -73,8 +73,8 @@ If `kubectl exec` or DNS stops working, run the provider-specific `patch-*-syste
 ## Key Concepts
 
 - **Lock taint**: SUNK applies `sunk.coreweave.com/lock=true:NoExecute` to compute nodes. Every pod on shared nodes must tolerate it. See the provider-specific `patch-*-system-tolerations` skill.
-- **`global.cks: false`**: Required Helm value for non-CoreWeave deployments. Pulls images from public GHCR instead of CoreWeave's private registry.
-- **`global.nodeSelector.affinity=null`**: Clears CoreWeave-specific node affinity from all Slurm pods.
+- **`slurmCluster.spec.sunkImage.repository: sunk.cwcr.io/operator`**: Required Helm value for non-CoreWeave deployments. The syncer and scheduler pull the SUNK operator image from `sunk.cwcr.io` with the `sunk-registry` pull secret; the Slurm images come from public GHCR.
+- **`slurmCluster.spec.affinity: null`**: Clears the CoreWeave-specific node affinity from the Slurm control plane (set in `helm-values/base/`; provider overlays set their own node label).
 - **Cluster type restrictions**: GKE Standard only (not Autopilot), EKS standard (not Fargate). SUNK needs privileged pods, hostNetwork, and custom DaemonSets.
 
 ## When Things Go Wrong

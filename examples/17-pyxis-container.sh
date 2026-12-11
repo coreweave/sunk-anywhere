@@ -9,9 +9,10 @@
 # which needs a seccomp profile file on every node at
 # /var/lib/kubelet/seccomp/profiles/enroot.
 #
-# Pyxis is disabled by default on EKS and GKE (seccomp profile absent). It
-# ships enabled only on CoreWeave clusters (cks: true) or when the deployer
-# has installed the profile and flipped compute.pyxis.enabled: true.
+# The kit's base values set compute.pyxis.enabled: true. The GKE overlay
+# relies on infrastructure/universal/seccomp-installer-daemonset.yaml for the
+# profile; the EKS overlay runs slurmd with seccomp Unconfined instead. The
+# test skips when the deployer has set compute.pyxis.enabled: false.
 #
 # Behaviour:
 #   - Detect pyxis support by asking srun for --help and grepping for

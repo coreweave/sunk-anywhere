@@ -4,16 +4,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-PackageName: sunk-anywhere
 
-# add-sunk-user.sh — single-user provisioning for SUNK without LDAP/SCIM.
+# add-sunk-user.sh - single-user provisioning for SUNK without LDAP/SCIM.
 #
 # One user per invocation. Idempotent: re-runs update the SSH key but don't
 # re-add the Linux user or re-insert the Slurm association.
 #
 # Scope: user is created on the login pod + home dir on shared NFS +
 # association in Slurm's accounting DB. Cross-pod identity on compute pods is
-# NOT handled by this script (documented limitation). For that you need
-# `compute.extraUsers` in your provider values (Option A in the skill) or
-# `configure-sunk-authentik-sssd` for LDAP-backed identity.
+# NOT handled by this script (documented limitation). In SUNK 8.x directory
+# users on every pod come from nsscache (SCIM, or LDAP via
+# `nsscache.nsscacheConfig`); SSSD was removed in 8.0.
+#
+# Validated on SUNK 8.x (kind): the script targets the shared group login pod
+# (`slurm-login-users-0`, container `sshd`) that the kit's `login.groups` entry
+# creates. The user can SSH in through the `slurm-login-users` Service. Jobs
+# submitted as that user still need the same UID on the controller and compute
+# pods (the limitation above).
 #
 # Usage:
 #   add-sunk-user.sh add --username alice --uid 1001 --gid 1001 \
@@ -26,7 +32,7 @@
 set -euo pipefail
 
 NS="${NS:-tenant-slurm}"
-LOGIN_POD="${LOGIN_POD:-slurm-login-0}"
+LOGIN_POD="${LOGIN_POD:-slurm-login-users-0}"
 LOGIN_CTR="${LOGIN_CTR:-sshd}"
 SLURM_ACCOUNT="${SLURM_ACCOUNT:-users}"
 KUBECONFIG_FLAG=""
@@ -65,7 +71,7 @@ Flags:
   --home PATH          default /home/<username>
   --slurm-account NAME default "users" (auto-created if absent)
   --namespace NS       default tenant-slurm
-  --login-pod POD      default slurm-login-0
+  --login-pod POD      default slurm-login-users-0
   --login-ctr CTR      default sshd
   --kubeconfig FILE    pass --kubeconfig=FILE to kubectl
   --context NAME       pass --context=NAME to kubectl

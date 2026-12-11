@@ -2,48 +2,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-PackageName: sunk-anywhere
 
-# SUNK Operator - Universal base values
+# SUNK Operator - Universal base values (SUNK 8.x chart layout)
 # Provider-agnostic SUNK operator configuration. Layer provider-specific overrides on top:
 #   helm install sunk <chart> -f helm-values/base/sunk-values.yaml -f helm-values/<provider>/sunk-values.yaml
+#
+# In 8.x the sunk chart holds only cluster-wide pieces: the operator, its CRDs,
+# the optional NVIDIA device plugin and the optional MOCO operator. The syncer
+# and scheduler are per-cluster and are configured in the slurm chart.
+
+# REQUIRED outside CoreWeave: the operator image defaults to a CoreWeave-internal
+# registry. Pull it from sunk.cwcr.io with the `sunk-registry` secret, created
+# in the operator namespace (see the deployment guides).
+imagePullSecrets:
+  - name: sunk-registry
 
 # Disable SUNK device plugin by default (most cloud providers have their own NVIDIA plugin)
 nvidia-device-plugin:
   enabled: false
 
 operator:
+  image:
+    repository: sunk.cwcr.io/operator
+  # The chart default (8 CPU / 32Gi) is sized for large production clusters
   resources:
     requests:
       cpu: 250m
       memory: 256Mi
     limits:
       memory: 1Gi
+  # PROVIDER: the chart default schedules the operator only onto nodes labeled
+  # node.coreweave.cloud/class=cpu. Override operator.affinity in your overlay.
   tolerations:
     - key: sunk.coreweave.com/lock
       operator: Exists
       effect: NoExecute
-  # No Prometheus or VictoriaMetrics operator installed by default
-  podMonitor:
-    enabled: false
-  vmPodScrape:
-    enabled: false
-
-syncer:
-  resources:
-    requests:
-      cpu: 100m
-      memory: 128Mi
-    limits:
-      memory: 512Mi
-  podMonitor:
-    enabled: false
-  vmPodScrape:
-    enabled: false
-
-scheduler:
-  podMonitor:
-    enabled: false
-  vmPodScrape:
-    enabled: false
 
 # MOCO installed separately via its own chart
 moco:

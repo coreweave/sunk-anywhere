@@ -25,17 +25,17 @@ Use this when:
 - You run a single-tenant cluster and don't need centralized IAM.
 - You're writing a demo and don't want to introduce LDAP complexity.
 
-If you need multi-user provisioning with authentik as the source of truth,
-use `configure-sunk-authentik-sssd` instead. The two skills are compatible:
-you can bootstrap one local user first and migrate to authentik later,
+If you need multi-user provisioning from a directory (LDAP or SCIM), use
+`configure-sunk-user-auth` (nsscache) instead. The two skills are compatible:
+you can bootstrap one local user first and migrate to a directory later,
 because the NFS home directory is the same either way.
 
 ## Prerequisites
 
-- Base SUNK deployed and healthy. `kubectl get pod -n tenant-slurm slurm-login-0`
-  should show `2/2 Running`.
+- Base SUNK deployed and healthy. `kubectl get pod -n tenant-slurm slurm-login-users-0`
+  should show the pod `Running` with all containers ready.
 - `kubectl exec` works against the login pod. Test:
-  `kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- id`
+  `kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- id`
 - Your public SSH key file (e.g. `~/.ssh/id_ed25519.pub`).
 
 ## Decisions you must make
@@ -89,7 +89,7 @@ Flags you'll reach for:
 ```bash
 --slurm-account myteam      # override the default account name
 --namespace sunk-prod       # override NS (default tenant-slurm)
---login-pod slurm-login-0   # override login pod
+--login-pod slurm-login-users-0   # override login pod (this is the default)
 --kubeconfig ~/.kube/eks-1  # when you're juggling multiple clusters
 --context gke-dev           # same
 ```
@@ -104,31 +104,31 @@ does. That means:
   combination specified`. Cause: slurmctld runs in the controller pod,
   calls `getpwuid(UID)` to map submissions to Slurm associations, and
   gets "User N not found" because the controller pod has never heard of
-  `alice`. See `slurm-controller -c slurmctld` logs for the actual error.
+  `alice`. See the slurmctld logs for the actual error:
+  `kubectl logs -n tenant-slurm deploy/slurm-controller -c slurmctld`.
 - **`srun --pty bash`** shows a numeric UID with no GECOS / no `$HOME`
   populated from passwd.
 
-**There is no chart-level `compute.extraUsers` (or equivalent) that fixes
-this in the upstream `coreweave/slurm` chart as of v7.3.0.** Earlier
-versions of this skill referenced such a value; it doesn't exist and
-setting it has no effect. The chart assumes an external directory
-service populates passwd/group on every pod.
+**There is no `compute.extraUsers` value (or equivalent) that fixes
+this in the SUNK 8.x `slurm` chart.** Earlier versions of this skill
+referenced such a value; it doesn't exist and setting it has no effect.
+SUNK assumes a directory populates passwd/group on every pod.
 
 To get job submission working for a user:
 
-1. **Use the authentik path** (`configure-sunk-authentik-sssd` skill).
-   sssd runs as a sidecar on every pod, so the controller resolves
-   users uniformly. This is the only supported "multi-pod identity"
-   path for sunk-anywhere deployments today.
-2. **Roll your own**: build a custom chart overlay that mounts a
-   synthetic `passwd`/`group` into the controller + login + compute
-   pods. Non-trivial; out of scope for this skill.
+1. **Use the nsscache path** (`configure-sunk-user-auth` skill). The
+   operator projects the nsscache passwd/group cache into the Slurm
+   pods, so the controller resolves users uniformly. On SUNK 8.x this
+   is the only directory integration (SSSD was removed in 8.0).
+2. **Roll your own**: mount a synthetic `passwd`/`group` into the
+   controller + login + compute pods. Non-trivial; out of scope for
+   this skill.
 
-If all you need is SSH access plus a Slurm association so an authentik-
-backed user can submit later (common pattern: authentik provides
-`/etc/passwd` via sssd, but you still want to drop the NFS SSH key and
-call `sacctmgr add user` for the association), this helper is the right
-tool — just skip Step 3's `sbatch` expectation until the authentik path
+If all you need is SSH access plus a Slurm association so a directory-
+backed user can submit later (common pattern: the directory provides
+passwd entries, but you still want to drop the NFS SSH key and call
+`sacctmgr add user` for the association), this helper is the right
+tool - just skip Step 3's `sbatch` expectation until the directory path
 is in place.
 
 ## Step 3: Verify SSH + sbatch work end-to-end
@@ -137,11 +137,11 @@ Get the login endpoint for your provider:
 
 ```bash
 # EKS (NLB)
-HOST=$(kubectl get svc -n tenant-slurm slurm-login -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+HOST=$(kubectl get svc -n tenant-slurm slurm-login-users -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
 echo "ssh -i ~/.ssh/id_ed25519 alice@$HOST"
 
 # GKE (ClusterIP + port-forward)
-kubectl port-forward -n tenant-slurm svc/slurm-login 2222:22 &
+kubectl port-forward -n tenant-slurm svc/slurm-login-users 2222:22 &
 echo "ssh -i ~/.ssh/id_ed25519 -p 2222 alice@localhost"
 ```
 
@@ -151,11 +151,12 @@ extent of what this skill alone gets you.
 **Do not expect `sbatch` to work yet.** Per Step 2, slurmctld can't
 resolve `alice` on the controller pod without a directory service, so
 submission fails with `Invalid account or account/partition combination
-specified`. This is surprising to first-time users — validated on GKE +
-EKS on 2026-04-20 and it's a chart-level gap, not a helper-script bug.
+specified`. This is surprising to first-time users. It was observed on
+GKE + EKS on 2026-04-20 (before the 8.x migration; not re-tested on 8.x)
+and it's a SUNK-level gap, not a helper-script bug.
 
-To reach `sbatch` → `COMPLETED`, stand up the authentik path on top of
-the user you just created (`configure-sunk-authentik-sssd` skill), then
+To reach `sbatch` -> `COMPLETED`, stand up the nsscache path on top of
+the user you just created (`configure-sunk-user-auth` skill), then
 re-submit. The NFS `authorized_keys` you dropped here stays valid.
 
 ## Rotating a user's SSH key
@@ -180,19 +181,19 @@ This runs `sacctmgr remove user` (preserves job history in `sacct`) and
 pods still carry the `/etc/passwd` entry if you used Option A; strip it
 from values and `helm upgrade` to fully clean up.
 
-## Migrate to authentik later (optional)
+## Migrate to a directory later (optional)
 
 Once the deployment is proven, swap this local user for a directory-backed
 one:
 
-1. Run the `configure-sunk-authentik-sssd` skill to deploy authentik and
-   enable sssd.
-2. Re-create `alice` as an authentik user with the same UID/GID.
+1. Run the `configure-sunk-user-auth` skill to enable nsscache against
+   your directory.
+2. Re-create `alice` as a directory user with the same UID/GID.
    `/home/alice` already exists and is writable, so there's no data
    migration.
 3. Run `./infrastructure/universal/add-sunk-user.sh remove --username alice
    --confirm` on the login pod to drop the local `/etc/passwd` entry.
-   sssd will then resolve `alice` from authentik on every pod.
+   nsscache will then resolve `alice` from the directory on every pod.
 
 ## Troubleshooting
 
@@ -211,9 +212,10 @@ one:
 - `infrastructure/universal/add-sunk-user.sh` — the helper script this
   skill wraps. All three subcommands (`add`, `update-key`, `remove`) live
   there.
-- `skills/universal/configure-sunk-authentik-sssd/SKILL.md` — the
-  authentik path for multi-user production.
-- `docs/universal/ssh-access.md` — decision table comparing the three
-  user-provisioning paths (this skill, authentik+sssd, CW IAM SCIM).
+- `skills/universal/configure-sunk-user-auth/SKILL.md` - the nsscache
+  path (LDAP or SCIM) for multi-user production. SSSD is not available
+  on SUNK 8.x.
+- `docs/universal/ssh-access.md` - decision table comparing the
+  user-provisioning paths.
 - `docs/universal/user-provisioning.md` — conceptual overview of directory
   backends and SSH key lifecycle.

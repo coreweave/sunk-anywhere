@@ -1,8 +1,8 @@
-# `add-sunk-user.sh` — what it does and what it doesn't
+# `add-sunk-user.sh` - what it does and what it doesn't
 
 This directory ships `add-sunk-user.sh`, a single-user provisioning helper
-for SUNK clusters that don't have an identity backend (authentik+sssd,
-CoreWeave IAM, etc.). It's the same primitive the
+for SUNK clusters that don't have an identity backend (nsscache with SCIM
+or LDAP, CoreWeave IAM, etc.). It's the same primitive the
 `bootstrap-sunk-local-user` skill invokes under the hood.
 
 See `skills/universal/bootstrap-sunk-local-user/SKILL.md` for the guided
@@ -42,8 +42,8 @@ show user` so you can confirm all three sides agree before walking away.
 else that needs the user's name (not just UID) does not.
 
 - `kubectl exec <compute-pod> -- id alice` returns "no such user".
-- `kubectl exec <controller-pod> -c slurmctld -- id alice` returns "no
-  such user".
+- `kubectl exec deploy/slurm-controller -c slurmctld -- id alice` returns
+  "no such user".
 - **`sbatch` FAILS** with `Invalid account or account/partition
   combination specified`. Root cause: slurmctld runs on the controller
   pod and does `getpwuid(UID)` to map submissions to Slurm associations;
@@ -53,18 +53,20 @@ else that needs the user's name (not just UID) does not.
   populated, `whoami` returns nothing.
 - Group memberships aren't enforced anywhere beyond the primary GID.
 
-**There is no `compute.extraUsers` (or equivalent) in the upstream
-`coreweave/slurm` chart as of v7.3.0.** Earlier drafts of this doc
+**There is no `compute.extraUsers` (or equivalent) in the SUNK `slurm`
+chart (checked against 8.3.0).** Earlier drafts of this doc
 referenced one; it was inaccurate. The chart assumes an external
 directory service populates `/etc/passwd` on every pod.
 
 To reach a working `sbatch` flow, you need one of:
 
-1. **`configure-sunk-authentik-sssd` skill** — stands up authentik as the
-   directory source with sssd as a sidecar on every pod. This is the
-   supported multi-pod identity path for sunk-anywhere. Heavier setup;
-   correct for anyone who actually needs to run jobs.
-2. **Roll your own chart overlay** — template a synthetic passwd/group
+1. **nsscache** - set `nsscache.enabled: true` and point it at a
+   directory (SCIM by default, or LDAP via `nsscache.nsscacheConfig` with
+   `source: ldap`). In SUNK 8.x this is the only source of directory
+   users; SSSD was removed in 8.0, so the `configure-sunk-authentik-sssd`
+   skill cannot work as written. Heavier setup; correct for anyone who
+   actually needs to run jobs.
+2. **Roll your own chart overlay** - template a synthetic passwd/group
    into controller + login + compute pod volumes. Non-trivial; out of
    scope for this helper.
 
@@ -82,10 +84,9 @@ deploy separately.
   hygiene is on you.
 - **Cross-cluster sync** — each cluster is provisioned independently.
   Run the command once per `--kubeconfig` / `--context`.
-- **Remove from compute pods** — `remove` tears down the login-pod Linux
-  user and the Slurm association, but if you wired Option A
-  (`compute.extraUsers`), you still need to strip the entry from values
-  and `helm upgrade` to flush compute pods.
+- **Remove from compute pods** - `remove` tears down the login-pod Linux
+  user and the Slurm association only. It does not touch any identity you
+  added to compute pods by other means.
 
 ## Usage pointers
 

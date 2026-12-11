@@ -6,6 +6,10 @@
 
 # Validate SUNK metrics pipeline on EKS.
 # Requires: kube-prometheus-stack installed (see infrastructure/eks/observability/install.sh).
+#
+# NOTE: not validated on SUNK 8.x. The syncer metrics endpoint (port 8080
+# /metrics) and the sunk-syncer PodMonitor target checked below have not been
+# confirmed against the 8.x per-cluster syncer Deployment.
 set -euo pipefail
 
 SLURM_NS="${SLURM_NS:-tenant-slurm}"

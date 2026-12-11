@@ -15,8 +15,9 @@ script, or values file that carries the detail.
 - **Status.** Running SUNK on your own infrastructure is early and actively
   evolving. The [provider table](../README.md) shows which tracks are validated
   today; the others ship the same skills and values and are being hardened.
-- **Images come from public GHCR.** Point your cluster at them as described in
-  [container-images.md](container-images.md).
+- **Slurm images come from public GHCR; the SUNK operator image comes from
+  `sunk.cwcr.io`** and needs a pull secret. Point your cluster at them as
+  described in [container-images.md](container-images.md).
 - **Know the namespace.** The Slurm workload components land in `tenant-slurm`,
   and the chart hardcodes the in-cluster NFS server hostname
   (`nfs-server.tenant-slurm.svc.cluster.local`,
@@ -46,12 +47,18 @@ you.
 - **What differs:** The upstream charts default to CoreWeave node affinity
   (`node.coreweave.cloud/class`, `node.coreweave.cloud/state`). Your nodes do
   not carry those labels, so control-plane and compute pods sit `Pending`.
-- **What you do:** Set `nodeSelector` / `affinity` to your cluster's own labels.
-  The base compute nodes ship with `nodeSelector: {}` and a `PROVIDER:` marker
+- **What you do:** Set `affinity` to your cluster's own labels in four places:
+  `operator.affinity` (sunk chart), and in the slurm chart
+  `slurmCluster.spec.affinity` (one affinity for the whole control plane),
+  `login.common.pod.affinity` (login pods do not inherit the control-plane
+  affinity) and `compute.nodes.<name>.affinity` (required: a NodeSet without a
+  node affinity is rejected, and `nodeSelector` is not read there). The base
+  clears the control-plane affinity and ships compute nodes with an affinity
+  that matches every Linux node plus a `PROVIDER:` marker
   (`helm-values/base/slurm-values.yaml`); the per-provider overlays
-  (`helm-values/{eks,gke,generic}/sunk-values.yaml`) show the pattern for the
-  operator and control plane. Either match your nodes to those overlays or
-  rewrite the affinity for your own label scheme.
+  (`helm-values/{eks,gke,generic}/{sunk,slurm}-values.yaml`) show the pattern.
+  Either match your nodes to those overlays or rewrite the affinity for your
+  own label scheme.
 - **Status:** Helm-values, per provider. You own the mapping to your labels.
 
 ### 2. Pyxis / enroot host security profiles
@@ -65,7 +72,7 @@ you.
     `infrastructure/universal/apparmor-profiles/enroot.profile` plus
     `infrastructure/universal/apparmor-installer-daemonset.yaml`. The installer
     is a no-op on hosts without `apparmor_parser` (AL2, AL2023, Bottlerocket).
-  See [security-model.md](security-model.md) for the three enablement paths and
+  See [security-model.md](security-model.md) for the enablement paths and
   for the Ubuntu detail: the upstream NVIDIA profile uses `abi <abi/4.0>`, which
   AppArmor 3.x on **Ubuntu 22.04** cannot parse. **Ubuntu 24.04** (AppArmor 4.x)
   parses it; the vendored CoreWeave profile avoids the `abi` line and parses on
@@ -89,12 +96,16 @@ you.
 
 ### 4. Container images
 
-- **What differs:** The chart can pull from CoreWeave's internal registry,
-  which you cannot reach.
-- **What you do:** Keep `global.cks: false` (the base default) so images pull
-  from public GHCR. Full detail, including the air-gapped case, in
+- **What differs:** The SUNK operator image (also run by the syncer and
+  scheduler) defaults to CoreWeave's internal registry, which you cannot reach.
+  The Slurm images default to public GHCR.
+- **What you do:** Keep the base values, which point the operator image at
+  `sunk.cwcr.io/operator` (`operator.image.repository` in the sunk chart,
+  `slurmCluster.spec.sunkImage.repository` in the slurm chart) and name the
+  `sunk-registry` pull secret. Create that secret in both the operator and the
+  Slurm namespace. Full detail, including the air-gapped case, in
   [container-images.md](container-images.md).
-- **Status:** Helm-values (one flag, already set in base).
+- **Status:** Helm-values (already set in base). You create the pull secret.
 
 ### 5. Privileged slurmd and cgroups
 
@@ -115,24 +126,26 @@ you.
 
 ### 6. Storage and PVC permissions
 
-- **What differs:** slurmctld runs as GID 401 and must write to its state PVC.
-- **What you do:** The base values set `podSecurityContext.fsGroup: 401` on the
-  controller and login pods. CSI drivers that honor `fsGroup` (EBS, GCE PD)
-  chown the volume on attach and it works. Drivers that do not chown
-  on mount can still give "Permission denied" on the state PVC; verify your
-  driver honors `fsGroup`, or arrange ownership another way. You also set
-  `storageClassName` (left `null` in base, with a `PROVIDER:` marker) for the
-  controller state volume, login SSH-key volume, and MOCO.
-- **Status:** Helm-values (fsGroup set). You verify your CSI driver and pick a
-  storage class.
+- **What differs:** slurmctld must write to its state PVC
+  (`slurm-slurmctld-state`), and the storage classes are yours, not CoreWeave's.
+- **What you do:** Set `storageClassName` (left unset in base, with a
+  `PROVIDER:` marker, so Kubernetes falls back to the cluster default
+  StorageClass) for the controller state volume
+  (`controller.stateVolume`), the login SSH-key volume (`login.sshKeyVolume`),
+  and the MOCO database (`database.mysqlCluster.persistence`). The base values
+  do not set a pod security context on the controller; the operator builds the
+  controller pod. If slurmctld reports "Permission denied" on the state PVC,
+  check how your CSI driver handles volume ownership.
+- **Status:** Helm-values. You pick a storage class and verify your CSI driver.
 
 ### 7. User provisioning
 
 - **What differs:** CoreWeave Cloud provisions users via CW IAM and SCIM into
   nsscache. That pipeline does not exist on your cluster, and `nsscache.enabled`
-  is `false` by default here for that reason.
-- **What you do:** Pick one of the two paths that work off-CoreWeave (see the
-  decision table in [ssh-access.md](ssh-access.md)):
+  is set to `false` in the base values for that reason (the 8.x default is
+  enabled).
+- **What you do:** Pick one of the two paths (see the decision table in
+  [ssh-access.md](ssh-access.md)):
   - **Simple** (`bootstrap-sunk-local-user` skill +
     `infrastructure/universal/add-sunk-user.sh`): creates an SSH-able Linux user
     and a Slurm association on the **login pod**. Good for first-touch and
@@ -141,20 +154,25 @@ you.
     the user resolves only on the login pod, so **`sbatch` fails** ("Invalid
     account or account/partition combination") because slurmctld on the
     controller pod cannot resolve the user. There is no `compute.extraUsers` in
-    `coreweave/slurm` v7.3.0.
-  - **authentik + sssd** (`configure-sunk-authentik-sssd` skill): authentik as
-    the directory source with sssd on every pod, so users resolve uniformly on
-    controller and compute. This is the intended multi-pod identity path for
-    `sbatch`, and the one to use if you need to run jobs. Validate it on your
-    cluster; end-to-end authentik+sssd validation is still being hardened.
+    the `slurm` chart.
+  - **Directory users via nsscache**: set `nsscache.enabled: true` and point it
+    at a directory (SCIM by default, or LDAP via `nsscache.nsscacheConfig` with
+    `source: ldap`; the base values carry a ready-to-edit LDAP block), so users
+    resolve uniformly on controller, login and compute. In SUNK 8.x this is the
+    only source of directory users, and the one to use if you need to run jobs.
+    SSSD was removed in 8.0, so the `configure-sunk-authentik-sssd` skill
+    (authentik as the directory source with sssd on every pod) cannot work as
+    written on 8.x.
 - **Status:** Two documented paths. Simple is scripted but login-only;
-  multi-pod identity (authentik+sssd) you stand up yourself.
+  multi-pod identity (a directory plus nsscache) you stand up yourself.
 
 ### 8. Reaching the login node
 
 - **What differs:** There is no web UI and no Kubernetes-Secret login. Access is
-  SSH (or `kubectl exec`) into `slurm-login-0`, exposed through a Service. The
-  base Service type is `ClusterIP`.
+  SSH (or `kubectl exec`) into `slurm-login-users-0`, the shared login pod for
+  the `users` group in `login.groups`, exposed through the Service
+  `slurm-login-users`. The base Service type is `ClusterIP`
+  (`login.common.service.type`).
 - **What you do:** Expose it for your cluster: a LoadBalancer (the EKS overlay
   ships NLB annotations), `kubectl port-forward` (the GKE default), or NodePort.
   NodePort and external routing assume a working kube-proxy and CNI, which a
@@ -164,15 +182,13 @@ you.
 
 ### 9. GPU device plugin
 
-- **What differs:** On CoreWeave, SUNK ships its own GPU device plugin
-  (`sunkDevicePlugin`). Your managed GPU node pool ships its own NVIDIA plugin
-  instead.
+- **What differs:** On CoreWeave, SUNK ships its own GPU device plugin. Your
+  managed GPU node pool ships its own NVIDIA plugin instead.
 - **What you do:** Use your provider's NVIDIA device plugin. The base disables
   the bundled one (`nvidia-device-plugin.enabled: false` in
   `helm-values/base/sunk-values.yaml`) because managed GPU node pools ship their
   own; the generic overlay enables it for bare-metal that has none. The
-  CoreWeave-specific `sunkDevicePlugin` and `sunkScheduler` keys are disabled in
-  base. The chart's Pod Scheduler (`scheduler.enabled: true`, which schedules
+  chart's Pod Scheduler (`scheduler.enabled: true`, which schedules
   Kubernetes pods through Slurm) stays enabled and is unaffected.
 - **Status:** Helm-values. You run on your provider's device plugin.
 

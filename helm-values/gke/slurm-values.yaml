@@ -2,55 +2,52 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-PackageName: sunk-anywhere
 
-# GKE-specific overrides. Use with:
+# GKE-specific overrides (SUNK 8.x chart layout). Use with:
 #   helm install slurm <chart> -f helm-values/base/slurm-values.yaml -f helm-values/gke/slurm-values.yaml
 #
 # GKE assumptions:
 #   CPU nodes: 2x e2-standard-4 (~3.9 CPU, ~13 Gi allocatable each) in nodepool "cpu-4"
 #   GPU nodes: 1x g2-standard-4 (1x L4) in nodepool "gpu"
 
+slurmCluster:
+  spec:
+    # One affinity for the whole control plane (controller, accounting, rest,
+    # syncer, scheduler). The MOCO MySQL pod placement is operator-managed.
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: cloud.google.com/gke-nodepool
+                  operator: In
+                  values:
+                    - cpu-4
+
 controller:
   stateVolume:
     storageClassName: premium-rwo
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: cloud.google.com/gke-nodepool
-                operator: In
-                values:
-                  - cpu-4
-
-accounting:
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: cloud.google.com/gke-nodepool
-                operator: In
-                values:
-                  - cpu-4
 
 login:
   sshKeyVolume:
     storageClassName: premium-rwo
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: cloud.google.com/gke-nodepool
-                operator: In
-                values:
-                  - cpu-4
+  common:
+    pod:
+      # Login pods do not inherit slurmCluster.spec.affinity
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: cloud.google.com/gke-nodepool
+                    operator: In
+                    values:
+                      - cpu-4
 
 compute:
   # Pyxis / enroot on GKE Container-Optimized OS.
   #
-  # COS enforces AppArmor for pods. The slurmd container's chart default
-  # annotation references `localhost/enroot`, a profile COS does not ship.
+  # COS enforces AppArmor for pods. With pyxis enabled the operator's default
+  # slurmd annotation references `localhost/enroot`, a profile COS does not ship.
   # Installing a real `enroot` profile on COS requires a privileged
   # nsenter-into-PID-1 DaemonSet that runs `apparmor_parser -r` against
   # the host; that works on some COS versions but the host userland is
@@ -66,17 +63,15 @@ compute:
   #
   # Seccomp is handled differently: COS's /var/lib/kubelet is writable and
   # the universal seccomp-installer DaemonSet works there, so we keep the
-  # chart's default seccomp profile reference (not overridden here).
+  # operator's default seccomp profile reference (not overridden here).
   #
   # See docs/universal/security-model.md for the full threat model and
   # the per-cloud posture matrix (GKE row).
   pyxis:
     enabled: true
     # `unconfined` overrides COS's default AppArmor profile for slurmd.
-    # If the chart ever starts refusing bare `unconfined` and insists on
-    # `localhost/<name>`, the fallback is to set this to "" and accept
-    # whatever the runtime applies; flip `enabled: false` if that breaks
-    # enroot on your COS image.
+    # An empty value does not clear it: the operator then falls back to
+    # `localhost/enroot`. Set `enabled: false` to turn pyxis off.
     appArmorProfile: unconfined
     plugstackOptions:
       - container_scope=job
@@ -96,6 +91,9 @@ compute:
   s6:
     nvidia-setup:
       type: oneshot
+      # 8.x rejects a script oneshot without timeoutUp
+      timeoutUp: 0
+      timeoutDown: 0
       script: |
         #!/usr/bin/env bash
         if [ -d /usr/local/nvidia/lib64 ]; then
@@ -119,12 +117,10 @@ compute:
         done
   nodes:
     cpu-workers:
-      nodeSelector:
-        cloud.google.com/gke-nodepool: cpu-4
-      # Bump cgroup memory above the base chart's 512Mi default. slurmd
+      # Bump cgroup memory above the base values' 512Mi default. slurmd
       # reads RealMemory from its cgroup memory limit, so the base
       # default caps RealMemory at 512 MB -- then DefMemPerCPU=2000 *
-      # skuCpu=4 = 8000 MB and any `srun` without --mem fails with
+      # 4 CPUs = 8000 MB and any `srun` without --mem fails with
       # "Requested node configuration is not available." e2-standard-4
       # has 16 GiB, so 12Gi limit leaves room for kubelet + system.
       resources:
@@ -133,12 +129,6 @@ compute:
           memory: 6Gi
         limits:
           memory: 12Gi
-      # OverSubscribe=FORCE:2 lets two single-CPU jobs share an
-      # e2-standard-4 (skuCpu>=2). Without it the default OverSubscribe=NO
-      # forces one-job-per-node and examples/10-cpu-share.sh has nothing
-      # to assert. Matches the EKS overlay.
-      partitionConfig:
-        OverSubscribe: "FORCE:2"
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -166,8 +156,6 @@ compute:
         limits:
           memory: 14Gi
           nvidia.com/gpu: "1"
-      nodeSelector:
-        cloud.google.com/gke-nodepool: gpu
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -178,51 +166,26 @@ compute:
                     values:
                       - gpu
 
-moco:
+database:
   mysqlCluster:
     persistence:
       storageClassName: premium-rwo
-    affinity:
-      nodeAffinity:
-        requiredDuringSchedulingIgnoredDuringExecution:
-          nodeSelectorTerms:
-            - matchExpressions:
-                - key: cloud.google.com/gke-nodepool
-                  operator: In
-                  values:
-                    - cpu-4
 
-syncer:
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: cloud.google.com/gke-nodepool
-                operator: In
-                values:
-                  - cpu-4
+# OverSubscribe=FORCE:2 lets two single-CPU jobs share an e2-standard-4.
+# Without it the default OverSubscribe=NO forces one-job-per-node and
+# examples/10-cpu-share.sh has nothing to assert. Matches the EKS overlay.
+partitions:
+  cpu-workers:
+    config:
+      OverSubscribe: "FORCE:2"
 
-# Pod scheduler: pin name to "sunk" so `spec.schedulerName: sunk` manifests
-# (examples/04, 15) route to this scheduler. Matches the EKS overlay.
-# A prior version of this file had two top-level `scheduler:` blocks; YAML
-# parsers silently keep only the last, so the first was dead. Merged here.
-scheduler:
-  name: sunk
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: cloud.google.com/gke-nodepool
-                operator: In
-                values:
-                  - cpu-4
+# The pod scheduler name is pinned to "sunk" in the base values
+# (scheduler.config.scheduler.name) so `spec.schedulerName: sunk` manifests
+# (examples/04, 15) route to this scheduler.
 
-# Pin DefMemPerCPU explicitly. e2-standard-4 has 4 vCPU / 16 GiB. After
-# reservedMemory: "0" the chart would auto-compute (16384 / 4) = 4096 per
-# CPU, but any small test pod with --mem=64M would still be constrained by
-# the per-partition default. Pin to a value that works across both
-# partitions so examples with no --mem flag don't fail scheduling.
+# Pin DefMemPerCPU explicitly. e2-standard-4 has 4 vCPU / 16 GiB. Any small
+# test job with --mem=64M would still be constrained by the cluster default.
+# Pin to a value that works across both partitions so examples with no --mem
+# flag don't fail scheduling.
 slurmConfig:
   DefMemPerCPU: 2000

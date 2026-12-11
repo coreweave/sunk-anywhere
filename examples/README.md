@@ -1,6 +1,6 @@
 # Slurm Test Suite
 
-End-to-end smoke tests for a SUNK deployment. Each test runs ~1–2 min, asserts
+End-to-end smoke tests for a SUNK deployment. Each test runs ~1-2 min, asserts
 completion, and skips cleanly when prerequisites aren't met.
 
 ## How to run
@@ -11,10 +11,10 @@ From a host with `kubectl` access to the cluster:
 ./examples/run-all.sh                       # run everything applicable
 ./examples/run-all.sh --dry-run             # print what would run
 ./examples/run-all.sh --only=02-sbatch-cpu-job.sh   # single test
-./examples/run-all.sh --ns=tenant-slurm --login-pod=slurm-login-0
+./examples/run-all.sh --ns=tenant-slurm --login-pod=slurm-login-users-0
 ```
 
-`run-all.sh` copies the shell tests into `slurm-login-0:/home/examples`
+`run-all.sh` copies the shell tests into `slurm-login-users-0:/home/examples`
 (shared NFS, survives pod restarts) and executes each via `kubectl exec`. YAML
 tests are `kubectl apply`'d from the host. Test 16 is host-side because it
 orchestrates both a pod and a Slurm job concurrently.

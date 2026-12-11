@@ -8,7 +8,7 @@
 # set on the AmazonCloudWatchAgent CR.
 #
 # We scrape two Prometheus endpoints already present in a SUNK-on-EKS cluster:
-#   1. sunk-syncer       (tenant-slurm/slurm-syncer, port 8080 /metrics) — Slurm
+#   1. sunk-syncer       (tenant-slurm/slurm-syncer, port 8080 /metrics) - Slurm
 #                        controller stats: jobs running/pending, node state,
 #                        partition info, scheduler cycle.
 #   2. dcgm-exporter     (monitoring/dcgm-exporter, port 9400 /metrics) — GPU
@@ -19,6 +19,9 @@
 # strict `metric_declaration` whitelist, keeping ~30 streams in the
 # `ContainerInsights/Prometheus` namespace. See
 # infrastructure/eks/observability/cloudwatch-prometheus-cr-patch.sh.
+#
+# NOTE: the sunk-syncer scrape job has not been validated on SUNK 8.x (the
+# syncer metrics port and path are unconfirmed for the 8.x syncer Deployment).
 apiVersion: v1
 kind: ConfigMap
 metadata:

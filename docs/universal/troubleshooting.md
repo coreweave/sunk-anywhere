@@ -11,21 +11,22 @@ For provider-specific troubleshooting (GKE system pod eviction, provider-specifi
 Run these commands first to narrow down the problem:
 
 ```bash
-# 1. Are all pods healthy?
+# 1. Is the cluster Ready, and are all pods healthy?
+kubectl get slurmcluster -n tenant-slurm
 kubectl get pods -n tenant-slurm
 kubectl get pods -n sunk
 
 # 2. Are Slurm nodes registered and idle?
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- sinfo
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- sinfo
 
 # 3. Can a basic job run?
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- srun --mem=100 hostname
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- srun --mem=100 hostname
 
 # 4. Does kubectl exec work? (tests connectivity agent)
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- echo "exec works"
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- echo "exec works"
 
 # 5. Does DNS work inside pods?
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- nslookup kubernetes.default
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- nslookup kubernetes.default
 
 # 6. Is the NFS server healthy?
 kubectl get pods -n tenant-slurm -l app=nfs-server
@@ -42,43 +43,53 @@ If step 4 fails, the provider's connectivity agent was likely evicted by the loc
 
 ### Pods stuck in Pending with FailedScheduling
 
-**Symptom:** SUNK operator, syncer, or scheduler pods stay `Pending`. Events show affinity/nodeSelector failures.
+**Symptom:** SUNK operator, controller, syncer, scheduler, or login pods stay `Pending`. Events show node affinity failures.
 
-**Cause:** The Helm chart ships with CoreWeave-specific node affinity rules that don't match your cluster's node labels.
+**Cause:** The chart defaults require the CoreWeave node label `node.coreweave.cloud/class=cpu`, which doesn't exist on your cluster, or your overlay's node label doesn't match your nodes.
 
-**Fix:** Override affinity in your Helm install/upgrade. Set `affinity: null` on operator, scheduler, and syncer in your values files, or use `--set-json` to clear it.
+**Fix:** Set the affinity for your node labels in your values files. There are three places:
+
+- `operator.affinity` in the sunk chart (the operator pod).
+- `slurmCluster.spec.affinity` in the slurm chart: one affinity for the whole control plane (controller, accounting, REST, syncer, scheduler). The base values set `affinity: null` to clear the chart default; the provider overlays set their own node label.
+- `login.common.pod.affinity` in the slurm chart: login pods do not inherit `slurmCluster.spec.affinity`.
+
+Compute NodeSets are separate: every `compute.nodes.<name>` must set `affinity` (a NodeSet without a node affinity is rejected), and the chart does not read `nodeSelector` there.
 
 ### Syncer/scheduler show CreateContainerConfigError
 
-**Symptom:** Syncer or scheduler pods show `CreateContainerConfigError` immediately after install.
+**Symptom:** `slurm-syncer`, `slurm-scheduler`, or `slurm-hooksapi` pods show `CreateContainerConfigError` (`secret "slurm-syncer" not found`) immediately after install.
 
-**Cause:** The `slurm-secret-job` hasn't completed yet. It generates JWT secrets that syncer and scheduler need.
+**Cause:** The JWT secret job (pod `slurm-jwt-secret-job-<id>`) hasn't completed yet. The operator runs it to create the `slurm-syncer` Secret that the syncer, scheduler and hooks API need.
 
-**Fix:** Wait 2-3 minutes. Watch the job:
+**Fix:** This is normal for the first few minutes. Watch the job pod and the Secret:
 
 ```bash
-kubectl get jobs -n tenant-slurm | grep secret
+kubectl get pods -n tenant-slurm | grep jwt-secret-job
+kubectl get secret -n tenant-slurm slurm-syncer
 ```
 
-Once the job reaches `Completed`, the pods will start. If they don't recover after 3 minutes, restart the affected pods.
+Once the Secret exists, the pods will start. If they don't recover a few minutes after that, restart the affected pods.
 
-### Service slurm-login is invalid: externalTrafficPolicy
+### Service slurm-login-users is invalid: externalTrafficPolicy
 
-**Symptom:** Helm install fails with a validation error about `externalTrafficPolicy` on the login service.
+**Symptom:** The login Service is rejected with a validation error about `externalTrafficPolicy`.
 
-**Cause:** The chart defaults to `externalTrafficPolicy: Local`, which is invalid for `ClusterIP` service type.
+**Cause:** The operator default for the login Service is `type: LoadBalancer` with `externalTrafficPolicy: Local`, and `Local` is invalid for the `ClusterIP` service type.
 
-**Fix:** Set in your slurm-values.yaml:
+**Fix:** The login Service settings live under `login.common.service` in your slurm-values.yaml:
 
 ```yaml
 login:
-  service:
-    externalTrafficPolicy: ""
+  common:
+    service:
+      type: ClusterIP
 ```
+
+The kit's base values set only `type: ClusterIP` and deploy cleanly on SUNK 8.x, so this error has not been reproduced on 8.x. If you set `login.common.service.externalTrafficPolicy` yourself, make sure it is valid for the service type you chose.
 
 ### PVCs stuck in Pending
 
-**Symptom:** Controller state volume or MOCO MySQL PVCs stay `Pending`.
+**Symptom:** Controller state volume (`slurm-slurmctld-state`), login host-key volume (`slurm-ssh-host-keys`), or MOCO MySQL (`mysql-data-moco-slurm-0`) PVCs stay `Pending`.
 
 **Cause:** No `storageClassName` specified, or the specified class doesn't exist on your cluster.
 
@@ -89,7 +100,11 @@ controller:
   stateVolume:
     storageClassName: <your-storage-class>
 
-moco:
+login:
+  sshKeyVolume:
+    storageClassName: <your-storage-class>
+
+database:
   mysqlCluster:
     persistence:
       storageClassName: <your-storage-class>
@@ -153,23 +168,18 @@ kubectl wait --for=condition=Available -n cert-manager deployment/cert-manager -
 # 3. MOCO
 # (follow MOCO installation docs)
 
-# 4. Then install SUNK
+# 4. Then install SUNK (sunk chart first, then slurm chart)
 ```
+
+Also confirm `accounting.database.backend: moco` is set in your slurm values (the base values set it). An empty value falls back to `cwdb`, which is a CoreWeave-only backend.
 
 ### Helm install fails with monitoring CRD errors
 
-**Symptom:** Chart tries to create PodMonitor, VMPodScrape, or other monitoring CRDs that don't exist.
+**Symptom:** Install fails on PodMonitor, VMPodScrape, or other monitoring resources whose CRDs don't exist on your cluster.
 
-**Cause:** Chart defaults include CoreWeave-specific monitoring resources.
+**Cause:** Older values files carried `podMonitor` / `vmPodScrape` toggles for CoreWeave-specific monitoring resources.
 
-**Fix:** Disable monitoring CRDs in your Helm values:
-
-```yaml
-podMonitor:
-  enabled: false
-vmPodScrape:
-  enabled: false
-```
+**Fix:** The SUNK 8.x charts have no `podMonitor` or `vmPodScrape` values, so remove those keys from your values files. The operator creates VMPodScrape objects itself, and only when that CRD is installed on the cluster. To scrape metrics with another stack, create your own monitoring resources (see the [monitoring guide](monitoring-guide.md)).
 
 ---
 
@@ -187,7 +197,7 @@ DefMemPerCPU = (node_allocatable_memory_MB - reservedMemory_MB) / cpus_available
 
 **Symptom:** slurmd fails to start or nodes never register. Logs show a negative DefMemPerCPU value (e.g., `-3072`).
 
-**Cause:** The chart defaults to `reservedMemory: 4Gi` (4096 MB), which is subtracted from allocatable memory. On small nodes, this leaves too little memory and the formula produces a negative value.
+**Cause:** The operator defaults to `reservedMemory: 4Gi` (4096 MB), which is subtracted from allocatable memory. On small nodes, this leaves too little memory and the formula produces a negative value.
 
 **Fix:** Set `reservedMemory` to `"0"` and lower `DefMemPerCPU`:
 
@@ -224,7 +234,7 @@ srun: job 1 queued and waiting for resources
 
    ```bash
    sinfo -o '%P %a %N %G'
-   # If gpu-workers is missing, enable it in your overlay:
+   # If gpu-workers is missing, enable the NodeSet and its partition in your overlay:
    ```
 
    ```yaml
@@ -233,6 +243,11 @@ srun: job 1 queued and waiting for resources
        gpu-workers:
          enabled: true
          replicas: 1
+
+   partitions:
+     gpu-workers:
+       enabled: true
+       feature: gpu-workers
    ```
 
    Then `helm upgrade` and wait for the GPU nodepool/nodegroup to
@@ -316,6 +331,9 @@ compute:
   s6:
     nvidia-setup:
       type: oneshot
+      # 8.x rejects a script oneshot without timeoutUp
+      timeoutUp: 0
+      timeoutDown: 0
       script: |
         #!/usr/bin/env bash
         if [ -d /usr/local/nvidia/lib64 ]; then
@@ -332,6 +350,8 @@ Adjust the path (`/usr/local/nvidia`) if your provider mounts drivers elsewhere.
 **Symptom:** `sinfo` shows GPU nodes in `INVALID_REG` state.
 
 **Cause:** GRES mismatch between what Slurm expects (gres.conf) and what the node reports. SUNK container images lack compile-time NVML support, so `AutoDetect=nvml` fails silently.
+
+> **Not verified on SUNK 8.x.** In 8.x the `slurm-slurm-conf` ConfigMap is operator-managed and manual edits are reverted by the operator, so the manual gres.conf patch below is not expected to stick. The 8.x replacement procedure has not been tested in this kit, and `AutoDetect=nvml` behaviour outside CoreWeave has not been re-checked on 8.x. First make sure `gresGpu` in `compute.nodes.<name>` matches the GPU on the node.
 
 **Fix:** Patch gres.conf with explicit per-node GPU entries:
 
@@ -350,13 +370,15 @@ After patching, restart the GPU pod and resume the node:
 ```bash
 kubectl delete pod -n tenant-slurm <gpu-pod>
 # Wait 30s for pod restart
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   scontrol update NodeName=<gpu-pod> State=RESUME
 ```
 
 ### gres.conf reset after helm upgrade
 
-**Expected behavior.** The chart overwrites the ConfigMap on every `helm install` or `helm upgrade`, replacing your manual gres.conf patch with `AutoDetect=nvml` (which silently fails).
+**Expected behavior.** The `slurm-slurm-conf` ConfigMap is operator-managed: the operator regenerates it from the values and reverts manual edits, so a manual gres.conf patch does not survive.
+
+> **Not verified on SUNK 8.x.** The re-patch procedure below was written for a chart-managed ConfigMap. Because the operator reverts manual edits in 8.x, it is not expected to hold, and its 8.x replacement has not been tested in this kit.
 
 **Fix:** Re-run the gres.conf patch after every Helm upgrade:
 
@@ -368,7 +390,7 @@ bash infrastructure/sunk-post-upgrade.sh
 
 **Cause 1:** No GPU capacity. Check `kubectl describe node <gpu-node>` for allocatable GPUs.
 
-**Cause 2:** `nodeSelector` mismatch. Verify it matches your GPU pool label.
+**Cause 2:** Node affinity mismatch. Verify `compute.nodes.<name>.affinity` matches your GPU pool label (the chart does not read `nodeSelector` under `compute.nodes`).
 
 **Cause 3:** Missing resource request. Both `requests` and `limits` must include `nvidia.com/gpu: "1"` in the compute node config.
 
@@ -378,7 +400,7 @@ When switching GPU types (e.g., T4 to L4), update ALL of these or you'll get `IN
 
 1. GPU type and machine type in node pool creation
 2. `gresGpu` in compute node config
-3. `Type=` and `File=` in gres.conf patch
+3. `Type=` and `File=` in gres.conf patch (if you use one; see the 8.x note under [GPU nodes stuck in INVALID_REG](#gpu-nodes-stuck-in-invalid_reg))
 4. The GPU class label value
 
 ### Seccomp profile not available for Pyxis/enroot
@@ -407,7 +429,7 @@ kubectl rollout status -n seccomp-installer ds/seccomp-installer --timeout=120s
 **Fix (fallback):** If you can't run a DaemonSet with hostPath
 (restrictive PodSecurityPolicy, OPA/Kyverno rule, etc.), either:
 
-- Disable Pyxis in your overlay: `compute.pyxis.enabled: false`, OR
+- Disable Pyxis in your overlay: `compute.pyxis.enabled: false` (Pyxis is enabled by default in 8.x), OR
 - Override the profile type to unconfined (less secure, unblocks testing):
 
   ```yaml
@@ -417,6 +439,8 @@ kubectl rollout status -n seccomp-installer ds/seccomp-installer --timeout=120s
         seccompProfile:
           type: Unconfined
   ```
+
+  The value must be set explicitly: a null or empty value does not clear the operator's default `profiles/enroot` seccomp profile. The same applies to AppArmor: on nodes without the `enroot` AppArmor profile, set `compute.pyxis.appArmorProfile: unconfined` (an empty string falls back to `localhost/enroot`).
 
 To verify the DaemonSet landed the profile on a specific node:
 
@@ -457,7 +481,7 @@ kubectl run -it --rm nfs-test --image=ubuntu -- \
 **Fix:** Verify NFS server is Running, PVC is Bound, and test from the login node:
 
 ```bash
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   bash -c 'touch /home/test.txt && srun --mem=100 cat /home/test.txt && rm /home/test.txt'
 ```
 
@@ -474,8 +498,9 @@ kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- \
 **Fix:** Check controller status:
 
 ```bash
-kubectl get pods -n tenant-slurm slurm-controller-0
-kubectl describe pod -n tenant-slurm slurm-controller-0
+kubectl get slurmcluster -n tenant-slurm
+kubectl get pods -n tenant-slurm -l app.kubernetes.io/component=controller
+kubectl describe deployment -n tenant-slurm slurm-controller
 ```
 
 MySQL/MOCO initialization can take 2+ minutes. Wait for all init containers to complete.
@@ -486,7 +511,7 @@ MySQL/MOCO initialization can take 2+ minutes. Wait for all init containers to c
 
 **Fix:**
 
-1. Check controller logs: `kubectl logs -n tenant-slurm slurm-controller-0 -c slurmd`
+1. Check controller logs: `kubectl logs -n tenant-slurm deploy/slurm-controller -c slurmctld`
 2. Verify gresGpu matches the actual GPU type
 3. Run `scontrol reconfigure` from the login node after fixing config
 
@@ -506,11 +531,11 @@ scontrol update NodeName=<NAME> State=RESUME
 
 **Cause:** The syncer isn't running or lacks RBAC to remove the lock taint from nodes.
 
-**Fix:** Verify syncer is running:
+**Fix:** Verify syncer is running. It is a per-cluster Deployment in the Slurm namespace:
 
 ```bash
-kubectl get pods -n sunk | grep syncer
-kubectl logs -n sunk <syncer-pod>
+kubectl get deployment -n tenant-slurm slurm-syncer
+kubectl logs -n tenant-slurm deploy/slurm-syncer
 ```
 
 ---
@@ -547,17 +572,24 @@ Check these in order:
 
 **Cause:** Munge keys differ between controller and compute pods, or munge daemon isn't running.
 
-**Fix:** All pods must mount the same `slurm-munge-key` secret. Verify:
+**Fix:** All pods must mount the same `slurm-munge-secret` secret. Verify:
 
 ```bash
-kubectl get secret slurm-munge-key -n tenant-slurm
+kubectl get secret slurm-munge-secret -n tenant-slurm
 ```
 
 ### User lookup fails ("User not found" in Slurm)
 
 **Cause:** nsscache not synced.
 
-**Fix:** Force sync on affected pods:
+**Fix:** nsscache runs as the `slurm-nsscache` Deployment (only when `nsscache.enabled: true`) and fetches every `nsscache.fetchInterval` seconds. Check it first:
+
+```bash
+kubectl get slurmcluster -n tenant-slurm        # NSSCACHE column
+kubectl logs -n tenant-slurm deploy/slurm-nsscache --tail=50
+```
+
+The manual per-pod sync below has not been verified on SUNK 8.x:
 
 ```bash
 kubectl exec -n tenant-slurm <pod> -- nsscache sync
@@ -626,9 +658,10 @@ kubectl get configmap slurm-slurm-conf -n tenant-slurm -o yaml > gres-backup.yam
 # 2. Backup Helm values
 helm get values slurm -n tenant-slurm > slurm-values-backup.yaml
 
-# 3. Preview changes
-helm diff upgrade slurm coreweave/slurm \
-  -f helm-values/slurm-values.yaml \
+# 3. Preview changes (upgrade the sunk chart first, then the slurm chart)
+helm diff upgrade slurm oci://sunk.cwcr.io/charts/slurm --version 8.3.0 \
+  -f helm-values/base/slurm-values.yaml \
+  -f helm-values/<provider>/slurm-values.yaml \
   -n tenant-slurm
 ```
 
@@ -638,13 +671,13 @@ After upgrading, always run the post-upgrade script:
 bash infrastructure/sunk-post-upgrade.sh
 ```
 
-This re-patches gres.conf, re-patches system tolerations, restarts GPU pods, and resumes nodes.
+This re-patches gres.conf, re-patches system tolerations, restarts GPU pods, and resumes nodes. The gres.conf step has not been verified on SUNK 8.x (the operator manages `slurm-slurm-conf` and reverts manual edits); see [GPU nodes stuck in INVALID_REG](#gpu-nodes-stuck-in-invalid_reg).
 
 ### GPU nodes INVALID_REG after upgrade
 
-**Cause:** gres.conf was overwritten by the chart (expected behavior).
+**Cause:** gres.conf was regenerated (expected behavior; the ConfigMap is operator-managed).
 
-**Fix:** `bash infrastructure/sunk-post-upgrade.sh`. If auto-detection picks wrong values, restore from your backup:
+**Fix (not verified on SUNK 8.x, see [GPU nodes stuck in INVALID_REG](#gpu-nodes-stuck-in-invalid_reg)):** `bash infrastructure/sunk-post-upgrade.sh`. If auto-detection picks wrong values, restore from your backup:
 
 ```bash
 cat gres-backup.yaml | grep -A 5 "gres.conf"
@@ -654,7 +687,7 @@ cat gres-backup.yaml | grep -A 5 "gres.conf"
 
 **Cause:** The `sunk.coreweave.com/gres-gpu` label is missing, and the fallback heuristic guessed wrong.
 
-**Fix:** Manually patch gres.conf using your backup values, then restart GPU pods.
+**Fix (not verified on SUNK 8.x):** Manually patch gres.conf using your backup values, then restart GPU pods. Also check that `gresGpu` under `compute.nodes.<name>` is set for the GPU NodeSet.
 
 ### MOCO MySQL unhealthy after upgrade
 
@@ -679,10 +712,10 @@ kubectl rollout restart -n cert-manager deployment/cert-manager
 
 These issues recur across multiple operations. Understanding them saves repeat debugging.
 
-**gres.conf is fragile.** The chart overwrites it on every Helm operation. There is no Helm value to set explicit GPU entries. You must patch the ConfigMap after every install or upgrade. Always back up before upgrading.
+**gres.conf is fragile.** The `slurm-slurm-conf` ConfigMap is operator-managed, so manual edits are reverted. The manual patch workflow in this doc has not been verified on SUNK 8.x and its replacement has not been tested; set `gresGpu` in your values and always back up before upgrading.
 
 **The lock taint is not configurable.** SUNK hardcodes `sunk.coreweave.com/lock=true:NoExecute`. You cannot disable it or change the key. Every pod that needs to run on compute nodes must tolerate it, including provider-managed system pods.
 
 **Provider-managed resources may be reconciled.** Providers periodically revert Deployment specs for system components. Your toleration patches may be stripped. Plan to re-run the patch script after cluster upgrades.
 
-**Chart defaults target CoreWeave.** Node affinity, monitoring CRDs, image registries, and resource sizing all default to CoreWeave infrastructure. Every non-CoreWeave deployment must override these.
+**Chart and operator defaults target CoreWeave.** Node affinity, the accounting database backend, the operator image registry, and resource sizing all default to CoreWeave infrastructure. A value you leave unset takes the operator default, so every non-CoreWeave deployment must override these (the kit's base values and provider overlays do).

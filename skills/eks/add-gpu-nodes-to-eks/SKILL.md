@@ -167,7 +167,7 @@ compute:
           nvidia.com/gpu: "1"       # bump to "8" for p4de/p5
 ```
 
-Keep the existing `nodeSelector`, `tolerations`, and image - they are already correct per conventions.
+Keep the existing `affinity` and `tolerations` - they are already correct per conventions. No image is pinned: the chart picks the Slurm image for its release, and GPU NodeSets get the CUDA extras image selected by `compute.cudaVersion`. The 8.x chart does not read `nodeSelector` under `compute.nodes`; placement is the `eks.amazonaws.com/nodegroup` node affinity.
 
 Also update the scheduler GPU-type map at the bottom of `slurm-values.yaml`:
 
@@ -184,7 +184,7 @@ If you switched to a much bigger instance (p4de/p5), revisit `slurmConfig.DefMem
 Upgrade:
 
 ```bash
-helm upgrade slurm coreweave/slurm -n slurm \
+helm upgrade slurm oci://sunk.cwcr.io/charts/slurm --version 8.3.0 -n slurm \
   -f helm-values/base/slurm-values.yaml \
   -f helm-values/eks/slurm-values.yaml
 ```
@@ -207,27 +207,27 @@ Re-run this after every EKS cluster upgrade or addon reinstall - AWS rewrites th
 Confirm Slurm sees the GPU and can allocate it:
 
 ```bash
-kubectl exec -n slurm slurm-login-0 -c sshd -- \
+kubectl exec -n slurm slurm-login-users-0 -c sshd -- \
   sinfo --Format=nodehost,partition,gres
 # Expected: the gpu-workers partition lists a node with gpu:a10g:1 (or l4:1 / a100:8 / h100:8).
 
-kubectl exec -n slurm slurm-login-0 -c sshd -- \
+kubectl exec -n slurm slurm-login-users-0 -c sshd -- \
   srun --partition=gpu-workers --gres=gpu:a10g:1 --mem=100 nvidia-smi
 # Expected: nvidia-smi output showing the A10G (or L4/A100/H100) - driver, CUDA, memory.
 ```
 
 If `sinfo` shows the node `INVALID_REG` or `DOWN`:
 
-1. Check the compute pod is running: `kubectl get pods -n slurm -l app.kubernetes.io/name=slurm,sunk.coreweave.com/nodeset=gpu-workers`.
+1. Check the compute pod is running: `kubectl get pods -n slurm -l app.kubernetes.io/name=slurmd,app.kubernetes.io/instance=slurm-gpu-workers`.
 2. If the pod is `Pending` with `Insufficient nvidia.com/gpu`, the device plugin did not claim the GPU - revisit Step 4.
-3. If the pod is `Running` but Slurm says `INVALID_REG`, gres autodetection mismatched. Unlike GKE, EKS's AL2-GPU AMI has a working NVML, so `AutoDetect=nvml` should succeed. If it fails, fall back to the explicit `gres.conf` patch pattern from `skills/gke/add-gpu-nodes-to-gke` (Step 4 there).
+3. If the pod is `Running` but Slurm says `INVALID_REG`, gres autodetection mismatched. Unlike GKE, EKS's AL2-GPU AMI has a working NVML, so `AutoDetect=nvml` should succeed. If it fails, see the explicit `gres.conf` patch pattern in `skills/gke/add-gpu-nodes-to-gke` (Step 4 there), which is not verified on SUNK 8.x: `slurm-slurm-conf` is operator-managed in 8.x and a manual patch is expected to be reverted.
 
 ## Step 8: GPU smoke tests
 
 ### Single-GPU CUDA sanity check
 
 ```bash
-kubectl exec -n slurm slurm-login-0 -c sshd -- \
+kubectl exec -n slurm slurm-login-users-0 -c sshd -- \
   srun --partition=gpu-workers --gres=gpu:a10g:1 --mem=4000 \
   bash -c 'python3 -c "import torch; t=torch.ones(1000, device=\"cuda\"); print(f\"CUDA OK: {t.sum().item()}\")"'
 # Expected: CUDA OK: 1000.0
@@ -271,6 +271,6 @@ The budget profile (1x `g5.xlarge` on-demand, 24h) lands around $30/day combined
 | Spot request stuck `pending-fulfillment` | No spot capacity in the chosen AZ | Remove `spot: true` for on-demand, or add more AZs to the nodegroup with `availabilityZones:`. |
 | Node goes `NotReady` mid-job | `kube-proxy` / `aws-node` evicted by lock taint | Step 6 patches these; re-run and confirm daemonsets list `sunk.coreweave.com/lock` in their tolerations. |
 | `p4de.24xlarge` stuck `pending` | P-instance quota (`L-7212CCBC`) is 0 | Separate quota from G/VT - request increase the same way as Step 1 but with the P quota code. |
-| Slurm node `INVALID_REG` with NVML autodetect | Container NVML path mismatch (rare on EKS AL2-GPU) | Use the explicit `gres.conf` patch from the GKE skill Step 4 as a fallback. |
+| Slurm node `INVALID_REG` with NVML autodetect | Container NVML path mismatch (rare on EKS AL2-GPU) | See the explicit `gres.conf` patch in the GKE skill Step 4 (not verified on SUNK 8.x). |
 | Cost estimator exits 1 after enabling GPU | Chosen profile exceeds `$50/day` budget | Expected for production profiles; override only with `--budget` raise and explicit user opt-in. |
 | Enroot scratch fills `/` on GPU node | Enroot default tmpdir is on the root EBS | Uncomment the `/opt/dlami/nvme` hostPath mount in `slurm-values.yaml` (already templated). Confirm the path exists on your instance family first. |

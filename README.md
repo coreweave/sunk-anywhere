@@ -27,7 +27,7 @@ each provider's deploy skill (e.g. `--skip-monitoring`, `--skip-gpu-monitoring`,
 | Component                  | Skip flag                  | What it gives you                                                       |
 |----------------------------|----------------------------|-------------------------------------------------------------------------|
 | SUNK operator + Slurm      | n/a (always required)      | controller, accounting, login, syncer, pod scheduler                    |
-| cert-manager + MOCO MySQL  | n/a (required dependency)  | TLS for webhooks, slurmdbd backing store                                |
+| cert-manager + MOCO MySQL  | n/a (required dependency)  | certificates for MOCO, slurmdbd backing store                           |
 | In-cluster NFS             | n/a (required dependency)  | shared `/home` across login + compute pods                              |
 | GKE-system tolerations     | n/a (required on GKE)      | keeps konnectivity-agent, kube-dns, etc. alive under the SUNK lock taint |
 | Cloud Monitoring dashboards | `--skip-monitoring`       | "SUNK: Cluster Overview" + "SUNK: Job Metrics" in your cloud console    |
@@ -40,7 +40,7 @@ each provider's deploy skill (e.g. `--skip-monitoring`, `--skip-gpu-monitoring`,
 | Component                  | How to enable                                     | What it gives you                                |
 |----------------------------|---------------------------------------------------|--------------------------------------------------|
 | GPU node pool              | `skills/<provider>/add-gpu-nodes-to-<provider>`   | accelerated partition + `gres=gpu:*` scheduling  |
-| Multi-user auth (LDAP)     | `skills/universal/configure-sunk-authentik-sssd`  | authentik as IdP, SSSD on compute pods           |
+| Multi-user auth (LDAP)     | `skills/universal/configure-sunk-user-auth`       | directory users synced by nsscache               |
 | SkyPilot integration       | `skills/universal/connect-skypilot-to-sunk`       | k8s-native job submission via SkyPilot           |
 | GPU health checks          | `examples/06-validate-gpu-health.sh`              | DCGM diagnostic sweep                            |
 
@@ -68,9 +68,20 @@ Autopilot (GKE) and Fargate (EKS) are not supported. SUNK requires privileged po
 
 The SUNK and Slurm Helm charts are CoreWeave proprietary software and require a
 separate license. Reach out to CoreWeave at
-<sunk@coreweave.com> to obtain access instructions for the chart repository.
-You will receive the repository URL to use wherever these docs show the
-`<COREWEAVE_HELM_REPO_URL>` placeholder.
+<sunk@coreweave.com> to obtain access. The charts and the SUNK operator image
+are served from the OCI registry `sunk.cwcr.io`; you authenticate with a
+CoreWeave API access token (the token's email is the username):
+
+```bash
+echo "[API-ACCESS-TOKEN]" | helm registry login sunk.cwcr.io --username [EMAIL] --password-stdin
+```
+
+This kit targets the SUNK 8.x chart line. The `sunk` and `slurm` charts are
+published at the same version (`oci://sunk.cwcr.io/charts/sunk` and
+`oci://sunk.cwcr.io/charts/slurm`, currently `8.3.0`). Each deployment guide
+also creates a `sunk-registry` image pull secret in every namespace a chart is
+installed into. See
+[Get started with SUNK Anywhere](https://docs.coreweave.com/products/sunk/sunk_anywhere/get-started).
 
 ### What "a Kubernetes cluster" means here
 
@@ -89,7 +100,7 @@ provide the prerequisites above. That track is in validation.
 ### Getting a user onto the cluster
 
 Once SUNK is deployed, you still need a Linux user + SSH key on the login
-pod before you can `ssh` or `sbatch`. Three paths are available; the
+pod before you can `ssh` or `sbatch`. More than one path is available; the
 default is the simple single-user helper. See
 [`docs/universal/ssh-access.md`](docs/universal/ssh-access.md) ("Pick your
 path") for the decision table.
@@ -104,8 +115,8 @@ path") for the decision table.
 | [GKE Deployment Guide](docs/gke/) | GKE-specific deployment and adaptations |
 | [EKS Deployment Guide](docs/eks/) | EKS-specific deployment and adaptations |
 | [Generic Deployment Guide](docs/generic/) | Bare-metal and on-prem deployment |
-| [SSH Access & User Provisioning Paths](docs/universal/ssh-access.md) | Decision table: simple default, authentik+sssd opt-in, CW-IAM note |
-| [User Provisioning (nsscache/LDAP reference)](docs/universal/user-provisioning.md) | Legacy reference — nsscache pipeline for CW IAM SCIM integration |
+| [SSH Access & User Provisioning Paths](docs/universal/ssh-access.md) | Decision table for the user-provisioning paths |
+| [User Provisioning (nsscache/LDAP reference)](docs/universal/user-provisioning.md) | Reference: nsscache pipeline for directory users (LDAP or SCIM) |
 | [Upgrading](docs/universal/upgrading.md) | Upgrade procedures and post-upgrade checklist |
 | [Monitoring Guide](docs/universal/monitoring-guide.md) | GPU metrics, Slurm metrics, dashboards, health checks |
 

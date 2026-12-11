@@ -14,7 +14,7 @@
 #   --only=<basename>   run a single test (e.g. --only=02-sbatch-cpu-job.sh)
 #   --dry-run           list what would run and skip reasons
 #   --ns=<ns>           override namespace (default tenant-slurm)
-#   --login-pod=<name>  override login pod (default slurm-login-0)
+#   --login-pod=<name>  override login pod (default slurm-login-users-0)
 #
 # Exit codes: 0 = no FAIL (SKIPs allowed), 1 = >=1 FAIL.
 #
@@ -23,7 +23,7 @@
 set -u
 
 NS="tenant-slurm"
-LOGIN_POD="slurm-login-0"
+LOGIN_POD="slurm-login-users-0"
 LOGIN_CTR="sshd"
 ONLY=""
 DRY_RUN=0

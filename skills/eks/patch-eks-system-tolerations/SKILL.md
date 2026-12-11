@@ -176,10 +176,10 @@ kubectl get pods -n kube-system -l k8s-app=aws-node -o wide
 kubectl get pods -n kube-system -l k8s-app=kube-proxy -o wide
 
 # 3. Test pod networking from a compute node pod
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- nslookup kubernetes.default
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- nslookup kubernetes.default
 
 # 4. Verify kubectl exec works
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- echo "exec works"
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- echo "exec works"
 
 # 5. Check for evicted pods
 kubectl get pods --all-namespaces --field-selector=status.phase=Failed | grep Evict

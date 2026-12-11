@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-PackageName: sunk-anywhere
 
+# NOTE: not validated on SUNK 8.x. The syncer metrics port and path below
+# have not been confirmed against the 8.x per-cluster syncer Deployment.
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
 metadata:

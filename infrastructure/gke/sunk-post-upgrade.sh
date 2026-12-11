@@ -13,6 +13,10 @@
 #   3. Rolling-restarts GPU worker pods to pick up the new gres.conf
 #   4. Resumes GPU nodes in Slurm after they rejoin
 #
+# NOTE: not validated on SUNK 8.x. In 8.x the `slurm-slurm-conf` ConfigMap is
+# managed by the SUNK operator, so the manual gres.conf patch in step 1 is
+# expected to be reverted. The 8.x replacement procedure has not been tested.
+#
 # Usage:
 #   bash infrastructure/sunk-post-upgrade.sh
 #   bash infrastructure/sunk-post-upgrade.sh --skip-tolerations
@@ -144,7 +148,7 @@ else
   done
 
   echo "  Waiting for GPU pods to restart ..."
-  kubectl wait --for=condition=Ready pod -n "$NAMESPACE" -l sunk.coreweave.com/role=compute --timeout=120s 2>/dev/null || true
+  kubectl wait --for=condition=Ready pod -n "$NAMESPACE" -l app.kubernetes.io/component=compute --timeout=120s 2>/dev/null || true
 
   # Give slurmd time to register with slurmctld
   sleep 10
@@ -218,7 +222,7 @@ if [ -n "$LOGIN_POD" ]; then
   kubectl exec -n "$NAMESPACE" "$LOGIN_POD" -c sshd -- srun --mem=100 hostname 2>/dev/null || echo "  srun failed (nodes may still be registering, retry in 30s)"
 else
   echo "  No login pod found. Verify manually:"
-  echo "    kubectl exec -n $NAMESPACE slurm-login-0 -c sshd -- sinfo"
+  echo "    kubectl exec -n $NAMESPACE slurm-login-users-0 -c sshd -- sinfo"
 fi
 
 echo ""

@@ -2,10 +2,13 @@
 
 SUNK (Slurm on Kubernetes) runs each Slurm "node" as a Kubernetes pod, turning a Kubernetes cluster into a Slurm cluster. This repo supports multiple cloud providers and bare-metal deployments.
 
-> **Prerequisite — Helm chart access.** The SUNK and Slurm Helm charts are
+> **Prerequisite: Helm chart access.** The SUNK and Slurm Helm charts are
 > licensed. Before following any deployment guide, reach out to CoreWeave at
-> <sunk@coreweave.com> for access instructions. You will receive the repository
-> URL to use wherever these docs show the `<COREWEAVE_HELM_REPO_URL>` placeholder.
+> <sunk@coreweave.com> for access. The charts (`oci://sunk.cwcr.io/charts/sunk`
+> and `oci://sunk.cwcr.io/charts/slurm`, SUNK 8.x) and the SUNK operator image
+> are pulled from `sunk.cwcr.io` with a CoreWeave API access token; each
+> deployment guide shows the `helm registry login` and `sunk-registry` pull
+> secret steps.
 
 ## Pick Your Provider
 
@@ -25,6 +28,6 @@ These apply to all providers:
 | [universal/helm-values-reference.md](universal/helm-values-reference.md) | Annotated Helm values for all three charts |
 | [universal/troubleshooting.md](universal/troubleshooting.md) | Generic Slurm-level troubleshooting (not cloud-specific) |
 | [universal/monitoring-guide.md](universal/monitoring-guide.md) | DCGM, syncer metrics, dashboard concepts |
-| [universal/ssh-access.md](universal/ssh-access.md) | SSH access & user-provisioning path decision table (simple, authentik+sssd, CW IAM note) |
-| [universal/user-provisioning.md](universal/user-provisioning.md) | Legacy reference: nsscache/LDAP pipeline (for CW IAM SCIM) |
+| [universal/ssh-access.md](universal/ssh-access.md) | SSH access & user-provisioning path decision table |
+| [universal/user-provisioning.md](universal/user-provisioning.md) | Reference: nsscache pipeline for directory users (LDAP or SCIM) |
 | [universal/upgrading.md](universal/upgrading.md) | Upgrade procedure |
