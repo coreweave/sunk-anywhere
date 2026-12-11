@@ -11,7 +11,7 @@ description: >
 
 # Connect SkyPilot to SUNK
 
-This skill walks through connecting SkyPilot to one or more SUNK clusters so you can submit GPU and CPU workloads via `sky launch`.
+This skill walks through connecting SkyPilot to one or more SUNK clusters so you can submit GPU and CPU workloads via `sky launch`. SkyPilot treats SUNK as a Slurm cluster: it connects over SSH to the login node and submits Slurm jobs there. It does not talk to the Kubernetes API.
 
 ## Prerequisites
 
@@ -174,9 +174,9 @@ This is not a bug. Larger nodes (production clusters with tens of GB of RAM) do 
 
 ## Bare-Metal vs Container Mode
 
-On managed Kubernetes providers (GKE, EKS) without Pyxis/enroot configured, SkyPilot runs in **bare-metal mode only**. Do not use the `image_id` field in your SkyPilot YAML unless the cluster has Pyxis properly configured.
+Container mode (the `image_id` field in your SkyPilot YAML) goes through Pyxis. Pyxis is enabled in `helm-values/base/slurm-values.yaml`, so it works once the cluster's Pyxis prerequisites are in place (the `enroot` seccomp profile, or the unconfined profiles the GKE and EKS overlays set). Check with `srun --container-image=ubuntu:24.04 hostname` from the login pod before you use `image_id`.
 
-Container mode (via Pyxis) is available on clusters that have Pyxis enabled and the required seccomp profiles installed.
+If Pyxis is disabled (`compute.pyxis.enabled: false`), SkyPilot runs in **bare-metal mode only**: leave `image_id` out.
 
 ---
 

@@ -176,7 +176,7 @@ infrastructure/eks/install-controllers.sh
 
 ### 4. Install shared storage
 
-SUNK needs a `ReadWriteMany` `slurm-home` PVC in the `tenant-slurm`
+SUNK needs a `ReadWriteMany` shared `/home` in the `tenant-slurm`
 namespace. Pick ONE path:
 
 ```bash
@@ -196,9 +196,9 @@ sed "s/__EFS_FS_ID__/$(cat /tmp/sunk-efs-id)/g" \
 kubectl apply -f infrastructure/eks/storage/efs-storageclass.yaml.template
 ```
 
-Both paths land the same `slurm-home` PVC name so the rest of the deploy
-is identical. See `infrastructure/eks/storage/README.md` for the full
-breakdown.
+Both paths create a `slurm-home` PVC. The shipped EKS overlay mounts the
+NFS-pod export directly by ClusterIP; for EFS, switch the `shared-home`
+volume to the PVC as shown in `infrastructure/eks/storage/README.md`.
 
 ### 5. Install SUNK + Slurm Helm charts
 

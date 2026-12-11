@@ -41,7 +41,7 @@ each provider's deploy skill (e.g. `--skip-monitoring`, `--skip-gpu-monitoring`,
 |----------------------------|---------------------------------------------------|--------------------------------------------------|
 | GPU node pool              | `skills/<provider>/add-gpu-nodes-to-<provider>`   | accelerated partition + `gres=gpu:*` scheduling  |
 | Multi-user auth (LDAP)     | `skills/universal/configure-sunk-user-auth`       | directory users synced by nsscache               |
-| SkyPilot integration       | `skills/universal/connect-skypilot-to-sunk`       | k8s-native job submission via SkyPilot           |
+| SkyPilot integration       | `skills/universal/connect-skypilot-to-sunk`       | Slurm job submission via SkyPilot (over SSH)      |
 | GPU health checks          | `examples/06-validate-gpu-health.sh`              | DCGM diagnostic sweep                            |
 
 ## Supported Providers

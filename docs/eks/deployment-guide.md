@@ -134,12 +134,12 @@ Slurm needs a shared `/home` accessible from every compute node. Pick the budget
 A single pod exports 100Gi of gp3-backed NFS. Costs the EBS volume only (~$8/mo).
 
 ```bash
-kubectl create namespace slurm
+kubectl create namespace tenant-slurm
 kubectl apply -f infrastructure/eks/storage/nfs-server-pod-eks.yaml
-kubectl wait --for=condition=Available -n slurm deployment/nfs-server --timeout=5m
+kubectl wait --for=condition=Available -n tenant-slurm deployment/nfs-server --timeout=5m
 ```
 
-Provisions the `nfs-backing-pvc` on gp3, the `nfs-server` Deployment pinned to `cpu-control`, a ClusterIP service, and the static `slurm-home` PVC that the SUNK chart consumes by name.
+Provisions the `nfs-backing-pvc` on gp3, the `nfs-server` Deployment pinned to `cpu-control`, a ClusterIP service, and a static `slurm-home` PV/PVC. The EKS overlay mounts the NFS export directly by the Service ClusterIP (`10.100.97.110`), not through the PVC.
 
 ### Production: managed EFS
 
@@ -175,16 +175,18 @@ export SUNK_VERSION=8.3.0
 # Log in to the SUNK chart registry
 echo "[API-ACCESS-TOKEN]" | helm registry login sunk.cwcr.io --username [EMAIL] --password-stdin
 
-# Pull secret for the operator image (both charts install into `slurm`)
-kubectl create namespace slurm --dry-run=client -o yaml | kubectl apply -f -
-kubectl create secret docker-registry sunk-registry --namespace slurm \
-  --docker-server=sunk.cwcr.io --docker-username=[EMAIL] --docker-password=[API-ACCESS-TOKEN]
+# Pull secret for the operator image, in each namespace a chart installs into
+for ns in sunk tenant-slurm; do
+  kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+  kubectl create secret docker-registry sunk-registry --namespace "$ns" \
+    --docker-server=sunk.cwcr.io --docker-username=[EMAIL] --docker-password=[API-ACCESS-TOKEN]
+done
 
-helm upgrade --install sunk oci://sunk.cwcr.io/charts/sunk --version "$SUNK_VERSION" -n slurm \
+helm upgrade --install sunk oci://sunk.cwcr.io/charts/sunk --version "$SUNK_VERSION" -n sunk \
   -f helm-values/base/sunk-values.yaml \
   -f helm-values/eks/sunk-values.yaml
 
-helm upgrade --install slurm oci://sunk.cwcr.io/charts/slurm --version "$SUNK_VERSION" -n slurm \
+helm upgrade --install slurm oci://sunk.cwcr.io/charts/slurm --version "$SUNK_VERSION" -n tenant-slurm \
   -f helm-values/base/slurm-values.yaml \
   -f helm-values/eks/slurm-values.yaml
 ```
@@ -201,9 +203,9 @@ The Helm release name is the Slurm cluster name: keep the release name `slurm`, 
 **Expected transient state:** the `slurm-syncer`, `slurm-scheduler` and `slurm-hooksapi` pods show `CreateContainerConfigError` (`secret "slurm-syncer" not found`) for a few minutes until the operator's `slurm-jwt-secret-job` pod creates the `slurm-syncer` Secret. This is NORMAL. Do not delete or restart pods during this window; that only extends the outage. Watch for the transition:
 
 ```bash
-kubectl get slurmcluster -n slurm -w
+kubectl get slurmcluster -n tenant-slurm -w
 # READY moves from Bootstrapping to Ready
-kubectl get pods -n slurm
+kubectl get pods -n tenant-slurm
 # The slurm-jwt-secret-job pod completes, then syncer/scheduler/hooksapi reach Running
 ```
 
@@ -247,27 +249,27 @@ The underlying script is `infrastructure/eks/patch-eks-tolerations.sh`. It patch
 
 ```bash
 # 1. Partitions and nodes report as idle
-kubectl exec -n slurm slurm-login-users-0 -c sshd -- sinfo
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- sinfo
 
 # 2. Minimal CPU job
-kubectl exec -n slurm slurm-login-users-0 -c sshd -- srun --mem=100 hostname
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- srun --mem=100 hostname
 
 # 3. Multi-node CPU job
-kubectl exec -n slurm slurm-login-users-0 -c sshd -- srun -N2 --mem=100 hostname
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- srun -N2 --mem=100 hostname
 
 # 4. GPU job (skip if CPU-only fallback is in effect)
-kubectl exec -n slurm slurm-login-users-0 -c sshd -- srun --gres=gpu:1 nvidia-smi
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- srun --gres=gpu:1 nvidia-smi
 
 # 5. Shared /home round-trip
-kubectl exec -n slurm slurm-login-users-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   bash -c 'echo hello > /home/verify.txt && srun cat /home/verify.txt'
 
 # 6. Syncer has no reconcile errors
-kubectl logs -n slurm -l app.kubernetes.io/name=sunk-syncer --tail=50 | \
+kubectl logs -n tenant-slurm -l app.kubernetes.io/name=sunk-syncer --tail=50 | \
   grep -iE 'error|failed' || echo OK
 
 # 7. SUNK pod scheduler is scheduling
-kubectl get pods -n slurm -o wide | grep slurm-scheduler
+kubectl get pods -n tenant-slurm -o wide | grep slurm-scheduler
 ```
 
 If any check fails, stop and diagnose before moving on. Common failures map to entries in [troubleshooting.md](troubleshooting.md).
@@ -377,7 +379,7 @@ infrastructure/eks/destroy/destroy-all.sh \
 
 The script chains the per-component teardowns:
 
-- `destroy/delete-slurm.sh` — uninstall SUNK + Slurm Helm releases, drain PVCs, delete `slurm` namespace.
+- `destroy/delete-slurm.sh` - uninstall SUNK + Slurm Helm releases, drain PVCs, delete the `tenant-slurm` and `sunk` namespaces.
 - `destroy/delete-observability.sh` — uninstall kube-prometheus-stack, remove PodMonitors and DCGM exporter.
 - `destroy/delete-storage.sh` — delete EFS filesystem + mount targets + security group; delete the NFS pod and backing PVC.
 - `eksctl delete cluster` — remove the cluster, VPC, NAT gateway, IAM roles, and OIDC provider.

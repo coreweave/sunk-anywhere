@@ -184,7 +184,7 @@ If you switched to a much bigger instance (p4de/p5), revisit `slurmConfig.DefMem
 Upgrade:
 
 ```bash
-helm upgrade slurm oci://sunk.cwcr.io/charts/slurm --version 8.3.0 -n slurm \
+helm upgrade slurm oci://sunk.cwcr.io/charts/slurm --version 8.3.0 -n tenant-slurm \
   -f helm-values/base/slurm-values.yaml \
   -f helm-values/eks/slurm-values.yaml
 ```
@@ -207,18 +207,18 @@ Re-run this after every EKS cluster upgrade or addon reinstall - AWS rewrites th
 Confirm Slurm sees the GPU and can allocate it:
 
 ```bash
-kubectl exec -n slurm slurm-login-users-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   sinfo --Format=nodehost,partition,gres
 # Expected: the gpu-workers partition lists a node with gpu:a10g:1 (or l4:1 / a100:8 / h100:8).
 
-kubectl exec -n slurm slurm-login-users-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   srun --partition=gpu-workers --gres=gpu:a10g:1 --mem=100 nvidia-smi
 # Expected: nvidia-smi output showing the A10G (or L4/A100/H100) - driver, CUDA, memory.
 ```
 
 If `sinfo` shows the node `INVALID_REG` or `DOWN`:
 
-1. Check the compute pod is running: `kubectl get pods -n slurm -l app.kubernetes.io/name=slurmd,app.kubernetes.io/instance=slurm-gpu-workers`.
+1. Check the compute pod is running: `kubectl get pods -n tenant-slurm -l app.kubernetes.io/name=slurmd,app.kubernetes.io/instance=slurm-gpu-workers`.
 2. If the pod is `Pending` with `Insufficient nvidia.com/gpu`, the device plugin did not claim the GPU - revisit Step 4.
 3. If the pod is `Running` but Slurm says `INVALID_REG`, gres autodetection mismatched. Unlike GKE, EKS's AL2-GPU AMI has a working NVML, so `AutoDetect=nvml` should succeed. If it fails, see the explicit `gres.conf` patch pattern in `skills/gke/add-gpu-nodes-to-gke` (Step 4 there), which is not verified on SUNK 8.x: `slurm-slurm-conf` is operator-managed in 8.x and a manual patch is expected to be reverted.
 
@@ -227,7 +227,7 @@ If `sinfo` shows the node `INVALID_REG` or `DOWN`:
 ### Single-GPU CUDA sanity check
 
 ```bash
-kubectl exec -n slurm slurm-login-users-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   srun --partition=gpu-workers --gres=gpu:a10g:1 --mem=4000 \
   bash -c 'python3 -c "import torch; t=torch.ones(1000, device=\"cuda\"); print(f\"CUDA OK: {t.sum().item()}\")"'
 # Expected: CUDA OK: 1000.0

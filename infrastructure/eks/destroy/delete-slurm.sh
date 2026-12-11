@@ -4,12 +4,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-PackageName: sunk-anywhere
 
-# Symmetric teardown for SUNK + Slurm Helm releases in the slurm namespace.
+# Symmetric teardown for the SUNK + Slurm Helm releases (namespaces sunk and tenant-slurm).
 #
 # Undoes what `helm install slurm` and `helm install sunk` did during bringup.
 # Idempotent: missing releases / missing namespace / missing PVCs are not errors.
 #
-# Per docs/eks/conventions.md, the `slurm` namespace is managed by SUNK + Slurm.
+# Per docs/eks/conventions.md, the slurm chart lives in `tenant-slurm` and the operator in `sunk`.
 
 set -euo pipefail
 
