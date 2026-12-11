@@ -181,7 +181,7 @@ kubectl rollout status deploy/kube-dns -n kube-system --timeout=180s
 kubectl rollout status sts/kube-state-metrics -n gke-managed-cim --timeout=180s
 
 # 3. kubectl exec works end-to-end through konnectivity (this is the canary).
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- hostname
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- hostname
 
 # 4. Check for evicted pods across all namespaces.
 kubectl get pods --all-namespaces --field-selector=status.phase=Failed | grep Evict || echo "  none"

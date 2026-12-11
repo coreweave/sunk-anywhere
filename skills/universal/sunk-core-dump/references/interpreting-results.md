@@ -17,7 +17,7 @@ The three most common failure cascades, all caused by the lock taint evicting sy
 |------------|----------|-------|
 | cert-manager evicted | Certificates expire → MOCO MySQL fails → Slurm accounting fails | `services/cert-manager-pods.txt` shows no Running pods |
 | Connectivity agent evicted | `kubectl exec` fails → appears everything is broken, but pods are actually running | `network/exec-test.txt` fails; `services/kube-system-pods.txt` shows evicted agent pods |
-| Syncer down | Slurm nodes drain → jobs fail, new nodes never join | `sunk/pods.txt` shows syncer not Running; `slurm-state/drained-nodes.txt` has many entries |
+| Syncer down | Slurm nodes drain, jobs fail, new nodes never join | `slurm-k8s/pods.txt` shows `slurm-syncer` not Running; `slurm-state/drained-nodes.txt` has many entries |
 
 ## Slurm Node States
 
@@ -70,9 +70,10 @@ In `sunk/nodesets.yaml`:
 - `status.numberDrain` > 0 means nodes are being drained
 - `status.numberUnavailable` > 0 means capacity shortfall
 
-In `sunk/sunkclusters.yaml` or `sunk/slurmclusters.yaml`:
-- Check `.status.conditions` — all should have `status: "True"` for healthy conditions
-- Key conditions: `Ready`, `SlurmClusterAvailable`, `NodeSetsAvailable`, `CertManagerAvailable`
+In `sunk/slurmclusters.yaml` (summary table in `sunk/slurmclusters-nodesets.txt`, where the READY column should show `Ready`):
+- Check `.status.conditions`: all should have `status: "True"` for healthy conditions
+- Per-component conditions: `SlurmClusterAvailable`, `SlurmctldAvailable`, `SyncerAvailable`, `SchedulerAvailable`, `LoginAvailable`, `DatabaseAvailable`, `AccountingAvailable`, `RestdAvailable`, `NsscacheAvailable`, `CleanupCompletingAvailable`
+- `slurm-syncer`, `slurm-scheduler` and `slurm-hooksapi` in `CreateContainerConfigError` (`secret "slurm-syncer" not found`) is normal for a few minutes after install, until the `slurm-jwt-secret-job` pod finishes
 
 ## Storage
 

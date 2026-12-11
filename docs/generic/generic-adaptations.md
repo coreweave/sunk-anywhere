@@ -29,7 +29,7 @@ controller:
   stateVolume:
     storageClassName: ceph-block
 
-moco:
+database:
   mysqlCluster:
     persistence:
       storageClassName: ceph-block
@@ -110,21 +110,25 @@ login:
   s6:
     mount-weka:
       type: oneshot
+      # a script oneshot must set timeoutUp
+      timeoutUp: 0
+      timeoutDown: 0
       script: |
         #!/usr/bin/env bash
         mkdir -p /mnt/weka
         mount -t wekafs <weka-endpoint>/fs /mnt/weka
 
 compute:
-  nodes:
-    gpu-workers:
-      s6:
-        mount-weka:
-          type: oneshot
-          script: |
-            #!/usr/bin/env bash
-            mkdir -p /mnt/weka
-            mount -t wekafs <weka-endpoint>/fs /mnt/weka
+  # compute.s6 applies to every compute pod
+  s6:
+    mount-weka:
+      type: oneshot
+      timeoutUp: 0
+      timeoutDown: 0
+      script: |
+        #!/usr/bin/env bash
+        mkdir -p /mnt/weka
+        mount -t wekafs <weka-endpoint>/fs /mnt/weka
 ```
 
 Alternatively, use the Weka CSI driver with PersistentVolumeClaims.

@@ -9,7 +9,7 @@
 # # banner after a live-verify run against a real EKS cluster passes.         #
 # ##############################################################################
 #
-# EKS-specific overrides for the SUNK operator. Use with:
+# EKS-specific overrides for the SUNK operator (SUNK 8.x chart layout). Use with:
 #   helm install sunk <chart> -f helm-values/base/sunk-values.yaml \
 #                             -f helm-values/eks/sunk-values.yaml
 #
@@ -17,17 +17,12 @@
 #   - Node label:        eks.amazonaws.com/nodegroup
 #   - Control nodegroup: cpu-control (m5.large, 2x on-demand)
 #   - Lock taint:        sunk.coreweave.com/lock=true:NoExecute
-#   - cert-manager:      installed separately by infrastructure/eks/install-controllers.sh
+#   - cert-manager/MOCO: installed separately by infrastructure/eks/install-controllers.sh
+#   - Syncer/scheduler:  per-cluster in 8.x, placed by slurmCluster.spec.affinity in the slurm chart
 
 # EKS GPU-optimized AMI ships NVIDIA drivers + device plugin, so the SUNK chart
 # should not deploy another one.
 nvidia-device-plugin:
-  enabled: false
-
-# cert-manager is installed as a cluster-level controller by
-# infrastructure/eks/install-controllers.sh, not by the SUNK subchart. Leaving
-# it enabled produces duplicate CRDs and webhook conflicts.
-cert-manager:
   enabled: false
 
 operator:
@@ -44,23 +39,6 @@ operator:
                 operator: In
                 values:
                   - cpu-control
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-
-scheduler:
-  nodeSelector:
-    eks.amazonaws.com/nodegroup: cpu-control
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-
-syncer:
-  enabled: true
-  nodeSelector:
-    eks.amazonaws.com/nodegroup: cpu-control
   tolerations:
     - key: sunk.coreweave.com/lock
       operator: Exists

@@ -17,7 +17,8 @@
 
 healthChecks:
   enabled: true
-  cluster: sunk-eks
+  # Slurm cluster name: the Helm release name of the slurm chart in SUNK 8.x
+  cluster: slurm
   gpuCount: 1
   tolerations:
     - key: nvidia.com/gpu

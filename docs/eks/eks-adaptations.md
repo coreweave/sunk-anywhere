@@ -18,8 +18,8 @@ Focused diffs between the GKE reference deployment and SUNK on EKS. Every row li
 | Primary node label key | `cloud.google.com/gke-nodepool` | `eks.amazonaws.com/nodegroup` | Each provider auto-applies its own label when nodes join. Values files and selectors must use the native key; no manual labeling required. |
 | Control plane cost | Free on GKE Standard | $0.10/hr flat ($2.40/day, ~$73/month) on EKS | AWS charges for the managed control plane regardless of workload. This is the single biggest fixed cost on the budget profile. |
 | cgroup mode | GKE defaults to cgroup v2, chart manages per-task cgroups | EKS AL2023 is cgroup v2, but the unified hierarchy is owned by host systemd; a pod-scoped `slurmd` cannot ask systemd for transient scopes and cannot write most controller files | `slurmd` on EKS must run privileged with `SYS_NICE`, `SYS_ADMIN`, `SYS_PTRACE`, `SYSLOG` AND `slurmConfig.cgroupConfig` has to set `IgnoreSystemd: yes` with `ConstrainCores/Devices/RAMSpace: no`. K8s pod limits become the only enforcement boundary. Full rationale: [../universal/security-model.md](../universal/security-model.md). |
-| Pyxis/enroot enablement | GKE COS enforces AppArmor; chart's `localhost/enroot` profile is absent on COS, so pyxis is disabled on GKE | EKS AL2023 does not load custom AppArmor profiles for pods (kubelet admission rejects `localhost/enroot` outright — cell 3c). We drop the chart's `localhost/enroot` annotation and clear the chart's custom seccomp profile reference; slurmd then runs enroot under privileged + caps. `/enroot` is on the container rootfs for CPU nodes and a hostPath to instance-local NVMe for GPU nodes | AppArmor enforcement is a separate axis from privileged (cell 3c showed the admission gate fires regardless of `privileged: true`). On EKS we disable the AppArmor reference and clear the seccomp profile because the host has neither loaded. On GKE the right move is to keep pyxis off until we ship an AppArmor installer DaemonSet. See [../universal/security-model.md](../universal/security-model.md) for the threat model and `localhostProfile: null` render-discipline note. |
-| Enroot seccomp DaemonSet | Required (`infrastructure/universal/seccomp-installer-daemonset.yaml`) if pyxis is ever enabled | NOT required. EKS relies on `compute.pyxis.podSecurityContext: null` + privileged slurmd. Skipping the DaemonSet removes a privileged hostPath-writing component from the cluster | The DaemonSet exists for providers that run pyxis unprivileged. EKS doesn't fit that path, so we avoid the extra moving part. |
+| Pyxis/enroot enablement | GKE COS enforces AppArmor and ships no `enroot` profile, so the GKE overlay sets `compute.pyxis.appArmorProfile: unconfined` and keeps the operator's default seccomp profile (installed by the seccomp-installer DaemonSet) | EKS AL2023 does not load custom AppArmor profiles for pods (kubelet admission rejects `localhost/enroot` outright, cell 3c). The EKS overlay sets `compute.pyxis.appArmorProfile: unconfined` and `compute.pyxis.podSecurityContext.seccompProfile.type: Unconfined`; slurmd then runs enroot under privileged + caps. `/enroot` is on the container rootfs for CPU nodes and a hostPath to instance-local NVMe for GPU nodes | AppArmor enforcement is a separate axis from privileged (cell 3c showed the admission gate fires regardless of `privileged: true`). On EKS both profiles are set to unconfined because the host has neither loaded. With pyxis enabled and the profiles unset, the operator applies `localhost/enroot` and the `profiles/enroot` seccomp profile, and an empty string or null does not clear them. See [../universal/security-model.md](../universal/security-model.md) for the threat model. |
+| Enroot seccomp DaemonSet | Required (`infrastructure/universal/seccomp-installer-daemonset.yaml`); pyxis is enabled and uses the operator's default seccomp profile | NOT required. EKS relies on `compute.pyxis.podSecurityContext.seccompProfile.type: Unconfined` + privileged slurmd. Skipping the DaemonSet removes a privileged hostPath-writing component from the cluster | The DaemonSet exists for providers that run pyxis unprivileged. EKS doesn't fit that path, so we avoid the extra moving part. |
 | Ingress for web UIs | GKE Ingress with managed certs via Google-managed SSL certs | AWS ALB via the Load Balancer Controller; certs via ACM or cert-manager | Not used by base SUNK but relevant if exposing Grafana or the SUNK UI. |
 | IAM workload identity | Google Workload Identity (KSA→GSA binding) | IRSA (`eks.amazonaws.com/role-arn` annotation on ServiceAccount) | EKS requires an explicit OIDC provider association (`eksctl utils associate-iam-oidc-provider`) and one IAM role per ServiceAccount. Handled by `infrastructure/eks/setup-irsa.sh`. |
 | Instance quotas | GCE CPU quota per region | Standard vCPU quota (`L-1216C47A`) + separate G/VT on-demand (`L-DB2E81BA`) + spot (`L-3819A6DF`) + P on-demand (`L-7212CCBC`) | AWS splits quotas by instance family AND pricing model. Default accounts often have 0 G/VT quota; raise before attempting GPU. |
@@ -33,21 +33,24 @@ EKS-specific overrides live in `helm-values/eks/`. Key settings that override th
 
 ### `sunk-values.yaml`
 
-- `cert-manager.enabled: false` — cert-manager is installed cluster-scoped by `install-controllers.sh`, not as a SUNK subchart. This avoids double-install conflicts.
-- `moco.enabled: false` for the same reason.
+- `operator.affinity` targets `eks.amazonaws.com/nodegroup=cpu-control` (the chart default requires the CoreWeave-only label `node.coreweave.cloud/class=cpu`), with the lock taint toleration in `operator.tolerations`.
+- `nvidia-device-plugin.enabled: false`: the EKS GPU-optimized AMI ships its own device plugin.
+- From the base: `operator.image.repository: sunk.cwcr.io/operator` with `imagePullSecrets: [sunk-registry]`, and `moco.enabled: false` (MOCO and cert-manager are installed cluster-scoped by `install-controllers.sh`).
 
 ### `slurm-values.yaml`
 
-- `global.cks: false` — pulls images from public GHCR, not the CoreWeave private registry.
-- StorageClass references: `controller.stateVolume.storageClassName: gp3`, `moco.mysqlCluster.persistence.storageClassName: gp3`, `login.sshKeyVolume.storageClassName: gp3`.
-- Node selectors keyed on `eks.amazonaws.com/nodegroup`.
-- Lock taint toleration on every component.
+- From the base: `slurmCluster.spec.sunkImage.repository: sunk.cwcr.io/operator` with `slurmCluster.spec.imagePullSecrets: [sunk-registry]` (the syncer and scheduler run the SUNK operator image), and `accounting.database.backend: moco`. The Slurm images come from public GHCR at the chart's Slurm version.
+- StorageClass references: `controller.stateVolume.storageClassName: gp3`, `database.mysqlCluster.persistence.storageClassName: gp3`, `login.sshKeyVolume.storageClassName: gp3`.
+- Node affinity keyed on `eks.amazonaws.com/nodegroup`: `slurmCluster.spec.affinity` (one affinity for the whole control plane), `login.common.pod.affinity` (login pods do not inherit it), and `compute.nodes.<name>.affinity` (required on every NodeSet).
+- Lock taint toleration in `slurmCluster.spec.tolerations` and `login.common.pod.tolerations` (base), and on each `compute.nodes.<name>.tolerations` list.
 - `compute.securityContext.privileged: true` plus the capability list above (cgroup v2 systemd-owned-hierarchy workaround). See [../universal/security-model.md](../universal/security-model.md).
-- `compute.pyxis.appArmorProfile: ""` + `compute.pyxis.podSecurityContext: null` — EKS-specific pyxis path that bypasses the seccomp installer DaemonSet.
-- `compute.pyxis.plugstackOptions: [container_scope=job]` + `compute.pyxis.enrootConfig` — per-user cache/data under `/var/tmp`, temp under `/enroot`.
-- `compute.s6.enroot-dirs` oneshot — creates enroot parent dirs with mode 1777 on pod start.
-- `slurmConfig.cgroupConfig` with `IgnoreSystemd: yes` and `Constrain*: no` — Slurm does not enforce per-task limits; k8s pod limits are the boundary.
-- `login.service` annotations that opt into the NLB (see table).
+- `compute.pyxis.appArmorProfile: unconfined` + `compute.pyxis.podSecurityContext.seccompProfile.type: Unconfined`: EKS-specific pyxis path that bypasses the seccomp installer DaemonSet.
+- `compute.pyxis.plugstackOptions: [container_scope=job]` + `compute.pyxis.enrootConfig`: per-user cache/data under `/var/tmp`, temp under `/enroot`.
+- `compute.s6.enroot-dirs` oneshot: creates enroot parent dirs with mode 1777 on pod start.
+- `slurmConfig.cgroupConfig` with `IgnoreSystemd: yes` and `Constrain*: no`: Slurm does not enforce per-task limits; k8s pod limits are the boundary.
+- `login.common.service` with `type: LoadBalancer` and the annotations that opt into the NLB (see table). The Service is `slurm-login-users`.
+- NFS volumes (`login.common.pod.volumes`, `compute.volumes`) point at the fixed ClusterIP `10.100.97.110` because EKS nodes do not resolve in-cluster DNS for NFS mounts.
+- `partitions.cpu-workers.config` / `partitions.gpu-workers.config` carry the per-partition Slurm options (`DefMemPerCPU`, `OverSubscribe`).
 
 ---
 

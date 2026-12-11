@@ -25,7 +25,7 @@ user opts out explicitly.
 3. **DCGM exporter + Slurm syncer scrape** — GPU + Slurm metrics into Cloud Monitoring (drives the dashboards above). Default: ON. Opt out: "skip gpu monitoring".
 4. **Default local user + SSH key** — caller's SSH key, slurmdbd association so `sbatch` works immediately. Default: ON. Opt out: "skip user provisioning".
 5. **Shared `/home` backend** — in-cluster NFS pod (default, single-AZ, demo). For production, swap to Filestore manually.
-6. **Layer-on later (opt-in only)** — LDAP multi-user via `configure-sunk-user-auth` (OpenLDAP) or `configure-sunk-authentik-sssd`; SkyPilot via `connect-skypilot-to-sunk`.
+6. **Layer-on later (opt-in only)** - directory users via `configure-sunk-user-auth` (nsscache with LDAP or SCIM); SkyPilot via `connect-skypilot-to-sunk`.
 
 ## Scope: what this skill deploys (opt-out contract)
 
@@ -109,19 +109,22 @@ Before starting, verify the following tools are installed:
    ```bash
    gcloud components install gke-gcloud-auth-plugin
    ```
-2. **Helm 3** with the CoreWeave chart repo. The SUNK and Slurm charts are
-   licensed; contact CoreWeave at sunk@coreweave.com for access instructions
-   and substitute the repository URL you receive for `<COREWEAVE_HELM_REPO_URL>`.
-   After adding the repo, fetch each chart's metadata as a preflight before
-   installing so you don't discover network/auth issues mid-deploy:
+2. **Helm 3** logged in to the SUNK chart registry. The SUNK and Slurm charts
+   and the SUNK operator image are licensed and served from `sunk.cwcr.io`.
+   Log in with a CoreWeave API access token: the token is the password and the
+   token's email is the username (see
+   https://docs.coreweave.com/products/sunk/sunk_anywhere/get-started). After
+   logging in, fetch each chart's metadata as a preflight before installing so
+   you don't discover network/auth issues mid-deploy:
    ```bash
-   helm repo add coreweave <COREWEAVE_HELM_REPO_URL> --force-update
-   helm repo update coreweave
+   echo "[API-ACCESS-TOKEN]" | helm registry login sunk.cwcr.io \
+     --username [EMAIL] --password-stdin
 
-   # Preflight: confirm the chart repo is reachable before installing.
-   helm show chart coreweave/sunk
-   helm show chart coreweave/slurm
+   # Preflight: confirm the charts are reachable before installing.
+   helm show chart oci://sunk.cwcr.io/charts/sunk --version 8.3.0
+   helm show chart oci://sunk.cwcr.io/charts/slurm --version 8.3.0
    ```
+   The chart version is the SUNK version: both charts are published at `8.3.0`.
 3. **kubectl** installed.
 4. **cert-manager Helm repo** (needed for MOCO):
    ```bash
@@ -161,7 +164,7 @@ Flags you'll reach for:
 --dry-run        print the gcloud command; create nothing
 ```
 
-**Minimum sizing:** 2x e2-standard-4 provides ~7.8 allocatable CPU and ~26 GiB RAM. The SUNK control plane needs ~2.7 CPU and ~8.8 GiB total. `--num-nodes=0` is invalid for GKE; the script enforces `--nodes >= 1`.
+**Minimum sizing:** 2x e2-standard-4 provides ~7.8 allocatable CPU and ~26 GiB RAM. The default GKE values request ~3.9 CPU in total (see "Minimum Resource Requirements"). `--num-nodes=0` is invalid for GKE; the script enforces `--nodes >= 1`.
 
 ## Step 2: Create Namespaces and Install Dependencies
 
@@ -173,6 +176,22 @@ kubectl create namespace tenant-slurm
 kubectl create namespace moco-system
 kubectl create namespace cert-manager
 kubectl create namespace monitoring
+```
+
+### Registry pull secret
+
+The SUNK operator image (used by the operator, the syncer and the scheduler)
+is pulled from `sunk.cwcr.io`. Create the `sunk-registry` pull secret in each
+namespace a chart is installed into, using the same credentials as
+`helm registry login`:
+
+```bash
+for ns in sunk tenant-slurm; do
+  kubectl create secret docker-registry sunk-registry --namespace "$ns" \
+    --docker-server=sunk.cwcr.io \
+    --docker-username=[EMAIL] \
+    --docker-password=[API-ACCESS-TOKEN]
+done
 ```
 
 ### cert-manager (required by MOCO)
@@ -196,11 +215,11 @@ kubectl -n cert-manager wait --for=condition=Available deploy \
 helm install moco moco/moco --namespace moco-system
 ```
 
-MOCO is installed separately from the SUNK chart to avoid version and configuration conflicts. The SUNK chart's built-in MOCO installation is disabled later.
+MOCO is installed separately from the SUNK chart to avoid version and configuration conflicts. The SUNK chart's built-in MOCO installation is disabled (`moco.enabled: false` in `helm-values/base/sunk-values.yaml`).
 
 ## Step 3: Deploy NFS Server
 
-GCE Persistent Disks are ReadWriteOnce only. SUNK requires shared `/home` across all pods (controller, login, compute). An in-cluster NFS server backed by a PD solves this.
+GCE Persistent Disks are ReadWriteOnce only. SUNK requires shared `/home` across all pods (login and compute). An in-cluster NFS server backed by a PD solves this.
 
 ### NFS image compatibility (CRITICAL)
 
@@ -253,7 +272,8 @@ On CoreWeave infrastructure, compute nodes are dedicated, so this is harmless. *
 
 ### Solution (two parts)
 
-**Part 1:** Every SUNK and Slurm pod must include this toleration in its Helm values:
+**Part 1:** Every SUNK and Slurm pod must tolerate the taint. The toleration
+is:
 ```yaml
 tolerations:
   - key: sunk.coreweave.com/lock
@@ -261,19 +281,30 @@ tolerations:
     effect: NoExecute
 ```
 
-This applies to: the SUNK operator, syncer, every Slurm control plane component (controller, accounting, rest, login), NFS server, secretJob, cleanupCompleting, and any other pod you deploy in the cluster.
+The base values already set it in the three places the 8.x charts read it:
+`operator.tolerations` (sunk chart, the SUNK operator),
+`slurmCluster.spec.tolerations` (slurm chart, ONE list for the whole control
+plane: controller, accounting, rest, syncer, scheduler) and
+`login.common.pod.tolerations` (login pods). The NFS server manifest carries
+it too. Add it to any other pod you deploy in the cluster.
 
 **Part 2:** GKE system pods must be patched separately after compute nodes join. See Step 7.
 
 ## Step 5: Deploy SUNK Operator
 
-Create `helm-values/gke/sunk-values.yaml`:
+The operator values are layered: `helm-values/base/sunk-values.yaml` plus
+`helm-values/gke/sunk-values.yaml`. Their merged effect is:
 
 ```yaml
+imagePullSecrets:
+  - name: sunk-registry  # Created in Step 2
+
 nvidia-device-plugin:
   enabled: false  # GKE provides its own NVIDIA device plugin
 
 operator:
+  image:
+    repository: sunk.cwcr.io/operator
   resources:
     requests: {cpu: 250m, memory: 256Mi}
     limits: {memory: 1Gi}
@@ -288,40 +319,23 @@ operator:
           - matchExpressions:
               - key: cloud.google.com/gke-nodepool
                 operator: In
-                values: ["CPU_POOL_NAME"]  # Replace with your CPU pool name
-  podMonitor:
-    enabled: false
-  vmPodScrape:
-    enabled: false
-
-syncer:
-  resources:
-    requests: {cpu: 100m, memory: 128Mi}
-    limits: {memory: 512Mi}
-  podMonitor:
-    enabled: false
-  vmPodScrape:
-    enabled: false
-
-scheduler:
-  podMonitor:
-    enabled: false
-  vmPodScrape:
-    enabled: false
+                values: ["cpu-4"]  # Replace with your CPU pool name
 
 moco:
   enabled: false  # Installed separately in Step 2
 ```
 
 Key points:
+- **`operator.image.repository` + `imagePullSecrets`**: The operator image defaults to a CoreWeave-internal registry. Outside CoreWeave it is pulled from `sunk.cwcr.io/operator` with the `sunk-registry` secret from Step 2.
 - **`nvidia-device-plugin.enabled: false`**: GKE auto-installs NVIDIA drivers and the standard device plugin on GPU node pools. The SUNK device plugin is a CoreWeave fork with custom resource naming that conflicts.
 - **Resource reductions**: The default operator requests (8 CPU / 32 Gi) are sized for CoreWeave production nodes and will not fit on e2-standard-4.
-- **Monitoring CRDs disabled**: GKE does not ship Prometheus Operator or VictoriaMetrics. Leaving `podMonitor` or `vmPodScrape` enabled causes CRD-not-found errors.
+- **`operator.affinity`**: The chart default schedules the operator only onto nodes labeled `node.coreweave.cloud/class=cpu`, which do not exist on GKE.
+- **No syncer or scheduler here**: In 8.x the sunk chart holds only the operator, its CRDs, the optional NVIDIA device plugin and the optional MOCO operator. The syncer and scheduler are per-cluster Deployments configured in the slurm chart (Step 6).
 - **`moco.enabled: false`**: MOCO was installed independently in Step 2.
 
 Deploy:
 ```bash
-helm upgrade --install sunk coreweave/sunk \
+helm upgrade --install sunk oci://sunk.cwcr.io/charts/sunk --version 8.3.0 \
   -f helm-values/base/sunk-values.yaml \
   -f helm-values/gke/sunk-values.yaml -n sunk
 ```
@@ -336,11 +350,114 @@ Two template values files are provided:
 
 Copy the appropriate template and customize it. The inline example below matches the minimal profile.
 
-Create `helm-values/gke/slurm-values.yaml`:
+The deploy command below layers `helm-values/base/slurm-values.yaml` and
+`helm-values/gke/slurm-values.yaml`. In 8.x the slurm chart renders one
+`SlurmCluster` (named after the Helm release, `slurm`) plus one `NodeSet` per
+enabled `compute.nodes.<key>`, and the SUNK operator builds everything else. A
+value left unset takes the operator default. The block below is the merged
+CPU-only view of the two files (the `gpu-workers` NodeSet, its partition and
+the s6 scripts are left out). Edit the files, not this block:
 
 ```yaml
-global:
-  cks: false  # REQUIRED: pull from public GHCR, not CoreWeave internal registry
+# --- Cluster-wide settings (apply to every control-plane component) ---
+slurmCluster:
+  spec:
+    # ONE affinity for controller, accounting, rest, syncer and scheduler
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: cloud.google.com/gke-nodepool
+                  operator: In
+                  values: ["cpu-4"]  # Replace with your CPU pool name
+    # ONE toleration list for the whole control plane
+    tolerations:
+      - key: sunk.coreweave.com/lock
+        operator: Exists
+        effect: NoExecute
+    sunkImage:
+      repository: sunk.cwcr.io/operator  # REQUIRED: image for the syncer and scheduler
+    imagePullSecrets:
+      - name: sunk-registry              # Created in Step 2
+
+# --- Control Plane Components ---
+controller:
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {memory: 1Gi}
+  stateVolume:
+    storageClassName: premium-rwo
+    size: 5Gi
+
+rest:
+  enabled: true  # REQUIRED: slurmrestd is rendered only when this is explicitly true
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {memory: 512Mi}
+
+accounting:
+  database:
+    backend: moco  # REQUIRED: an empty value falls back to `cwdb`, a CoreWeave-only operator
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 512Mi}
+
+# --- Database (MOCO MySQLCluster) ---
+database:
+  mysqlCluster:
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {memory: 1Gi}
+    persistence:
+      storageClassName: premium-rwo
+      size: 5Gi
+
+# --- Login pods ---
+login:
+  groups:
+    - name: users        # One shared login pod: slurm-login-users-0
+      groupPods: true
+      userPods: false
+  sshKeyVolume:
+    storageClassName: premium-rwo
+    size: 1Gi
+    accessModes: [ReadWriteOnce]
+  common:
+    pod:
+      resources:
+        requests: {cpu: 250m, memory: 512Mi}
+        limits: {memory: 2Gi}
+      tolerations:
+        - key: sunk.coreweave.com/lock
+          operator: Exists
+          effect: NoExecute
+      # Login pods do not inherit slurmCluster.spec.affinity
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: cloud.google.com/gke-nodepool
+                    operator: In
+                    values: ["cpu-4"]
+      volumes:
+        - name: shared-home
+          nfs:
+            server: nfs-server.tenant-slurm.svc.cluster.local
+            path: /
+      volumeMounts:
+        - name: shared-home
+          mountPath: /home
+    service:
+      type: ClusterIP    # Change to LoadBalancer for external SSH access
+
+# --- Compute Nodes ---
+compute:
+  reservedMemory: "0"
+  cacheDropper:
+    enabled: false
+  # Same NFS volume as the login pods; there is no shared global volume list in 8.x
   volumes:
     - name: shared-home
       nfs:
@@ -349,113 +466,31 @@ global:
   volumeMounts:
     - name: shared-home
       mountPath: /home
-
-clusterName: "sunk"  # Replace with your cluster name
-
-# --- Control Plane Components ---
-# Every component needs: lock toleration + CPU pool affinity + reduced resources
-
-controller:
-  resources:
-    requests: {cpu: 500m, memory: 1Gi}
-    limits: {memory: 2Gi}
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-  stateVolume:
-    storageClassName: premium-rwo
-    size: 5Gi
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: cloud.google.com/gke-nodepool
-                operator: In
-                values: ["CPU_POOL_NAME"]
-
-rest:
-  resources:
-    requests: {cpu: 100m, memory: 256Mi}
-    limits: {memory: 512Mi}
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-
-accounting:
-  resources:
-    requests: {cpu: 100m, memory: 256Mi}
-    limits: {memory: 512Mi}
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: cloud.google.com/gke-nodepool
-                operator: In
-                values: ["CPU_POOL_NAME"]
-
-login:
-  replicas: 1
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-  resources:
-    requests: {cpu: 250m, memory: 512Mi}
-    limits: {memory: 1Gi}
-  service:
-    type: ClusterIP           # Change to LoadBalancer for external SSH access
-    externalTrafficPolicy: "" # REQUIRED: chart defaults to "Local", which is invalid for ClusterIP
-  sshKeyVolume:
-    storageClassName: premium-rwo
-    size: 1Gi
-    accessModes: [ReadWriteOnce]
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: cloud.google.com/gke-nodepool
-                operator: In
-                values: ["CPU_POOL_NAME"]
-  loginController:
-    podMonitor: {enabled: false}
-    vmPodScrape: {enabled: false}
-  directoryCache:
-    podMonitor: {enabled: false}
-    vmPodScrape: {enabled: false}
-
-# --- Compute Nodes ---
-compute:
-  reservedMemory: "0"       # Default 4Gi causes negative DefMemPerCPU on small nodes
-  cacheDropper:
-    enabled: false
   pyxis:
     enabled: true            # Requires the universal seccomp-installer DaemonSet AND
-                             # compute.pyxis.appArmorProfile below. Set to false to skip
+                             # appArmorProfile below. Set to false to skip
                              # --container-image support entirely.
     appArmorProfile: unconfined  # COS enforces AppArmor but ships no `enroot` profile;
                                  # run slurmd unconfined. Privileged slurmd already has
                                  # the caps enroot needs, so this adds no meaningful risk.
+    plugstackOptions:
+      - container_scope=job
+    enrootConfig:
+      ENROOT_CACHE_PATH: /var/tmp/enroot-cache/user-$(id -u)
+      ENROOT_DATA_PATH: /var/tmp/enroot-data/user-$(id -u)
+      ENROOT_TEMP_PATH: /enroot
   securityContext:
     privileged: true         # Required for cgroup management, otherwise "cgroup mountpoint does not align"
   nodes:
-    cpu-workers:
-      enabled: true          # CRITICAL: chart defaults to false!
+    cpu-workers:             # Becomes NodeSet slurm-cpu-workers
+      enabled: true
       replicas: 2            # Match your CPU node count
       resources:
-        requests: {cpu: 250m, memory: 256Mi}
-        limits: {memory: 512Mi}
-      nodeSelector:
-        cloud.google.com/gke-nodepool: CPU_POOL_NAME
-      tolerations: []        # Empty array prevents inheriting CoreWeave default tolerations
+        requests: {cpu: "1", memory: 6Gi}
+        limits: {memory: 12Gi}  # slurmd reads RealMemory from this cgroup limit
+      tolerations: []
+      # REQUIRED: a NodeSet without a node affinity is rejected. The chart does
+      # not read `nodeSelector` under compute.nodes.
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -463,69 +498,37 @@ compute:
               - matchExpressions:
                   - key: cloud.google.com/gke-nodepool
                     operator: In
-                    values: ["CPU_POOL_NAME"]
+                    values: ["cpu-4"]
 
-# --- Syncer ---
-syncer:
+# --- Partitions ---
+partitions:
+  auto:
+    enabled: false           # Otherwise partitions are named <release>-<nodeset>
+  cpu-workers:
+    enabled: true
+    feature: cpu-workers
+    config:
+      OverSubscribe: "FORCE:2"
+
+# --- SUNK scheduler and syncer (per-cluster Deployments in 8.x) ---
+scheduler:
   enabled: true
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
   resources:
     requests: {cpu: 100m, memory: 128Mi}
-    limits: {memory: 256Mi}
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: cloud.google.com/gke-nodepool
-                operator: In
-                values: ["CPU_POOL_NAME"]
+    limits: {memory: 512Mi}
+  scope:
+    type: namespace          # The 8.x default is `cluster`
+    namespaces: []
+  config:
+    scheduler:
+      name: sunk             # Pods opt in with `spec.schedulerName: sunk`
 
-# --- Database ---
-moco:
-  enabled: true
-  mysqlCluster:
-    resources:
-      requests: {cpu: 250m, memory: 512Mi}
-      limits: {memory: 1Gi}
-    persistence:
-      storageClassName: premium-rwo
-      size: 5Gi
-    affinity:
-      nodeAffinity:
-        requiredDuringSchedulingIgnoredDuringExecution:
-          nodeSelectorTerms:
-            - matchExpressions:
-                - key: cloud.google.com/gke-nodepool
-                  operator: In
-                  values: ["CPU_POOL_NAME"]
-mysql:
-  enabled: false
+syncer:
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {memory: 512Mi}
 
-# --- Jobs need lock toleration ---
-secretJob:
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-cleanupCompleting:
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-
-# --- Disabled CoreWeave-specific features ---
-autoPartition:
-  enabled: false
-cacheDropper:
-  enabled: false
-sunkDevicePlugin:
-  enabled: false
-sunkScheduler:
-  enabled: false
+# --- nsscache defaults to ENABLED in 8.x; the kit provisions local users ---
 nsscache:
   enabled: false
 
@@ -537,50 +540,61 @@ munge:
 
 # --- Slurm config ---
 slurmConfig:
-  DefMemPerCPU: 100  # Default 4096 exceeds small node memory. Adjust for your node size.
+  DefMemPerCPU: 2000  # Must fit the cpu-workers memory limit above (see formula below)
 ```
 
 ### Why each adaptation matters
 
 | Setting | Default | GKE override | Reason |
 |---------|---------|--------------|--------|
-| `global.cks` | true | `false` | Pulls images from public GHCR instead of CoreWeave internal registry |
+| `slurmCluster.spec.affinity` | requires `node.coreweave.cloud/class=cpu` | `cloud.google.com/gke-nodepool` affinity | The chart default leaves the control plane Pending outside CoreWeave. One affinity covers controller, accounting, rest, syncer and scheduler |
+| `slurmCluster.spec.sunkImage.repository` | CoreWeave-internal registry | `sunk.cwcr.io/operator` | The syncer and scheduler run the SUNK operator image; pulled with `slurmCluster.spec.imagePullSecrets` (`sunk-registry`) |
+| `accounting.database.backend` | `moco` (an empty value falls back to `cwdb`) | `moco` | `cwdb` is a CoreWeave-only operator; `moco` uses the MOCO operator from Step 2 |
+| `rest.enabled` | not rendered | `true` | slurmrestd is deployed only when this is explicitly true |
+| `login.groups` | empty (no login pods) | group `users` | Login pods are created per POSIX group; the kit declares one shared pod `slurm-login-users-0` |
+| `login.common.service.type` | `LoadBalancer` | `ClusterIP` | ClusterIP + `kubectl port-forward` is the safe default; switch to `LoadBalancer` for external SSH |
+| `login.common.pod.affinity` | (none) | `cloud.google.com/gke-nodepool` affinity | Login pods do not inherit `slurmCluster.spec.affinity` |
 | `compute.reservedMemory` | "4Gi" | `"0"` | 4Gi subtracted from RealMemory causes negative DefMemPerCPU on small nodes |
 | `compute.pyxis.enabled` | true | `true` | Kept on. Requires the seccomp-installer DS AND `appArmorProfile: unconfined` below |
-| `compute.pyxis.appArmorProfile` | `localhost/enroot` | `unconfined` | COS ships no `enroot` AppArmor profile; run slurmd unconfined (privileged already covers enroot's caps) |
+| `compute.pyxis.appArmorProfile` | `localhost/enroot` | `unconfined` | COS ships no `enroot` AppArmor profile; run slurmd unconfined (privileged already covers enroot's caps). An empty value does not clear it |
 | `compute.securityContext.privileged` | false | `true` | Required for cgroup management; without it slurmd fails |
-| `compute.nodes.*.enabled` | false | `true` | Chart defaults all node groups to disabled |
-| `compute.nodes.*.tolerations` | CW defaults | `[]` | Empty array prevents inheriting CoreWeave-specific tolerations |
-| `slurmConfig.DefMemPerCPU` | 4096 | `100` | Must fit within node's available memory per CPU (see formula below) |
-| `login.service.externalTrafficPolicy` | "Local" | `""` | "Local" is invalid for ClusterIP services; causes Service creation failure |
+| `compute.nodes.*.enabled` | - | `true` | A NodeSet is rendered only for enabled node groups |
+| `compute.nodes.*.affinity` | (none) | `cloud.google.com/gke-nodepool` affinity | REQUIRED: a NodeSet without a node affinity is rejected, and the chart does not read `nodeSelector` under `compute.nodes` |
+| `slurmConfig.DefMemPerCPU` | 4096 | `2000` | Must fit within node's available memory per CPU (see formula below) |
 | `controller.stateVolume.storageClassName` | (none) | `premium-rwo` | GKE has no default StorageClass matching CW expectations; PVC stays Pending without this |
-| `autoPartition` | enabled | `false` | Depends on CoreWeave infrastructure |
-| `sunkDevicePlugin` | enabled | `false` | GKE has its own NVIDIA device plugin |
-| `sunkScheduler` | enabled | `false` | Depends on the SUNK device plugin |
+| `partitions.auto.enabled` | enabled | `false` | Auto partitions are named `<release>-<nodeset>`; the kit declares `cpu-workers` and `gpu-workers` explicitly so partition names stay stable |
+| `scheduler.scope.type` | `cluster` | `namespace` | Keeps the SUNK pod scheduler scoped to the release namespace |
+| `nsscache.enabled` | enabled | `false` | The kit provisions local users; enable it only with a directory (see `configure-sunk-user-auth`) |
 
 ### Deploy command
 
 ```bash
 # Install the enroot seccomp profile on every node BEFORE helm install slurm.
-# compute.pyxis.enabled defaults to true; without this DaemonSet, compute pods
+# compute.pyxis.enabled is true; without this DaemonSet, compute pods
 # get stuck in Init:CreateContainerError.
 kubectl apply -f infrastructure/universal/seccomp-installer-daemonset.yaml
 kubectl rollout status -n seccomp-installer ds/seccomp-installer --timeout=120s
 
 # Preflight posture printout — make the security choice visible before install.
 echo "About to install SUNK with security posture: capabilities-only (GKE COS, target)."
-echo "  Pyxis is OFF by default on GKE until an AppArmor profile loader ships."
+echo "  Pyxis is ON on GKE: slurmd runs with AppArmor unconfined (COS ships no enroot"
+echo "  profile) and the seccomp profile comes from the installer DaemonSet."
 echo "  See docs/universal/security-model.md for the per-cloud posture matrix."
 
-helm upgrade --install slurm coreweave/slurm \
+helm upgrade --install slurm oci://sunk.cwcr.io/charts/slurm --version 8.3.0 \
   -f helm-values/base/slurm-values.yaml \
   -f helm-values/gke/slurm-values.yaml \
   -n tenant-slurm
+
+# The operator builds the cluster. Re-run until READY shows `Ready`.
+kubectl get slurmcluster -n tenant-slurm
 ```
 
-The base values file (`helm-values/base/slurm-values.yaml`) sets `global.nodeSelector.affinity: null`, which clears the chart's default `node.coreweave.cloud/class=cpu` affinity that would otherwise leave Slurm control-plane pods Pending on GKE. If you bypass the base file (e.g., custom values only), append `--set-json 'global.nodeSelector.affinity=null'` to the helm command instead.
+The base values file (`helm-values/base/slurm-values.yaml`) sets `slurmCluster.spec.affinity: null`, which clears the chart's default `node.coreweave.cloud/class=cpu` affinity that would otherwise leave Slurm control-plane pods Pending on GKE; the GKE overlay then sets the `cloud.google.com/gke-nodepool` affinity. If you bypass the base file (e.g., custom values only), set `slurmCluster.spec.affinity` yourself or append `--set-json 'slurmCluster.spec.affinity=null'` to the helm command.
 
-> **Syncer secret delay (normal):** After `helm install`, the `slurm-syncer` and `slurm-scheduler` pods will show `CreateContainerConfigError` for 2-3 minutes. This is expected. The `slurm-secret-job` pod must generate JWT tokens first, which requires the controller to be fully running. Wait for the secret-job pod to reach `Completed` status, then the syncer and scheduler will start automatically. Do not delete or restart them during this window.
+> **Cluster readiness:** `kubectl get slurmcluster -n tenant-slurm` shows one `SlurmCluster` named `slurm` with per-component columns (SLURMCTLD, SYNCER, SCHEDULER, LOGIN, DATABASE, ACCOUNTING, RESTD, ...). It moves from `Bootstrapping` to `Ready` in a few minutes.
+
+> **Syncer secret delay (normal):** After `helm install`, the `slurm-syncer`, `slurm-scheduler` and `slurm-hooksapi` pods will show `CreateContainerConfigError` (`secret "slurm-syncer" not found`) for a few minutes. This is expected. The operator runs a `slurm-jwt-secret-job-<id>` pod that creates the `slurm-syncer` Secret, which requires the controller to be running. Once the Secret exists, the syncer, scheduler and hooks API start automatically. Do not delete or restart them during this window.
 
 > **Image-pull timing (normal):** On freshly created `e2-standard-4`
 > nodes, first-time pulls of `ghcr.io/coreweave/slurm-containers/*` images
@@ -613,7 +627,7 @@ Where:
 | e2-standard-16 | ~62,000 MB | 16 | 250m | ~15.75 | 3800-4000 |
 | n2-standard-32 | ~125,000 MB | 32 | 250m | ~31.75 | 4000 (default is fine) |
 
-For small dev clusters (e2-standard-4), set `DefMemPerCPU: 100` so basic jobs like `srun hostname` work without specifying `--mem`. For production nodes with 128+ GiB RAM, the chart default of 4096 is appropriate.
+The base values set `DefMemPerCPU: 100` so basic jobs like `srun hostname` work on any node without specifying `--mem`. The GKE overlay raises the `cpu-workers` memory limit to 12Gi (slurmd reads RealMemory from its cgroup memory limit) and pins `DefMemPerCPU: 2000` for e2-standard-4. For production nodes with 128+ GiB RAM, the chart default of 4096 is appropriate.
 
 ## Step 7: Patch GKE System Pods (MANDATORY — do not skip)
 
@@ -751,13 +765,16 @@ checks:
 ```bash
 helm upgrade --install gcm oci://ghcr.io/facebookresearch/charts/gcm \
   -f helm-values/gke/gcm-values.yaml \
-  --set healthChecks.cluster="$CLUSTER_NAME" \
   -n kube-system \
   --wait \
   --timeout=5m
 
 bash infrastructure/gke/patch-gcm-for-gke.sh
 ```
+
+`healthChecks.cluster` in `helm-values/gke/gcm-values.yaml` must match the
+Slurm cluster name, which in 8.x is the Helm release name of the slurm chart
+(`slurm`).
 
 Verify:
 
@@ -776,8 +793,8 @@ A SUNK cluster you can't `ssh` into is a demo, not a deploy. This step drops
 a single POSIX user onto the login pod with the caller's SSH public key and
 registers them with slurmdbd so `sbatch` works without a manual
 `sacctmgr add user`. Skip only if the user explicitly says they don't want a
-default user, or they're going straight to LDAP via
-`skills/universal/configure-sunk-authentik-sssd`.
+default user, or they're going straight to directory users via
+`skills/universal/configure-sunk-user-auth`.
 
 Defaults (override on the command line if needed):
 - `--username`: `$USER` from the caller's shell
@@ -797,19 +814,19 @@ bash infrastructure/universal/add-sunk-user.sh add \
 ```
 
 This handles only login-pod identity. Cross-pod identity on compute pods is a
-separate concern — see `skills/universal/bootstrap-sunk-local-user/SKILL.md`
-for the `compute.extraUsers` Helm-values knob, or
-`configure-sunk-authentik-sssd` for LDAP-backed identity across all pods.
+separate concern - see `skills/universal/bootstrap-sunk-local-user/SKILL.md`,
+or `configure-sunk-user-auth` for directory-backed identity (nsscache) across
+all pods.
 
 For a one-line login URL once provisioned (after Step 11 verification):
 
 ```bash
-# If login.service.type=ClusterIP (default), port-forward:
-kubectl port-forward -n tenant-slurm svc/slurm-login 2222:22
+# If login.common.service.type=ClusterIP (default), port-forward:
+kubectl port-forward -n tenant-slurm svc/slurm-login-users 2222:22
 # Then: ssh -p 2222 <username>@localhost
 ```
 
-Switch `login.service.type` to `LoadBalancer` in
+Switch `login.common.service.type` to `LoadBalancer` in
 `helm-values/gke/slurm-values.yaml` if you want a public address instead.
 
 ## Step 11: Verification Loop
@@ -819,11 +836,12 @@ Switch `login.service.type` to `LoadBalancer` in
 ### Check 1: All pods healthy
 
 ```bash
+kubectl get slurmcluster -n tenant-slurm
 kubectl get pods -n tenant-slurm
 kubectl get pods -n sunk
 ```
 
-**Pass condition:** All pods show `Running` or `Completed`. No `CrashLoopBackOff`, `Error`, or `Pending` (except: syncer/scheduler may show `CreateContainerConfigError` for up to 3 minutes after initial install, which is normal).
+**Pass condition:** The `slurm` SlurmCluster shows `Ready`, and all pods show `Running` or `Completed`. No `CrashLoopBackOff`, `Error`, or `Pending` (except: syncer/scheduler/hooksapi may show `CreateContainerConfigError` for a few minutes after initial install, which is normal).
 
 | Failure | Consult |
 |---------|---------|
@@ -835,7 +853,7 @@ kubectl get pods -n sunk
 ### Check 2: Slurm nodes idle
 
 ```bash
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- sinfo
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- sinfo
 ```
 
 **Pass condition:** All nodes show `idle` state. No nodes in `down`, `drain`, or `unknown`.
@@ -849,30 +867,30 @@ kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- sinfo
 ### Check 3: Job execution works
 
 ```bash
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- srun --mem=100 hostname
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- srun --mem=100 hostname
 ```
 
-**Pass condition:** Returns the hostname of a compute pod (e.g., `slurm-cpu-workers-000-xxxxx`).
+**Pass condition:** Returns the hostname of a compute pod (e.g., `slurm-cpu-workers-000-015`).
 
 | Failure | Action |
 |---------|--------|
-| `srun` hangs indefinitely | Check munge keys match: `kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- munge -n \| kubectl exec -n tenant-slurm -i <compute-pod> -c slurmd -- unmunge` |
+| `srun` hangs indefinitely | Check munge keys match: `kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- munge -n \| kubectl exec -n tenant-slurm -i <compute-pod> -c slurmd -- unmunge` |
 | `error: Unable to allocate resources` | Check `slurmConfig.DefMemPerCPU` is not too high for node size |
 | `srun: error: ...Invalid user id` | User auth issue; verify nsscache or use root: `srun --uid=0 --mem=100 hostname` |
 
 ### Check 4: Shared filesystem works
 
 ```bash
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- bash -c 'echo verification-test > /home/v.txt && srun --mem=100 cat /home/v.txt && rm /home/v.txt'
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- bash -c 'echo verification-test > /home/v.txt && srun --mem=100 cat /home/v.txt && rm /home/v.txt'
 ```
 
 **Pass condition:** Prints `verification-test`. This confirms NFS is mounted and accessible from both login and compute nodes.
 
 | Failure | Action |
 |---------|--------|
-| `/home/v.txt: No such file or directory` | NFS not mounted on compute. Check `global.volumes` and `global.volumeMounts` in values |
+| `/home/v.txt: No such file or directory` | NFS not mounted on compute. Check `compute.volumes` and `compute.volumeMounts` in values |
 | `Permission denied` | NFS server pod may need restart, or PVC is full |
-| Write succeeds but `srun cat` fails | NFS mounted on login but not compute. Verify global volume config applies to compute pods |
+| Write succeeds but `srun cat` fails | NFS mounted on login but not compute. Verify `compute.volumes` / `compute.volumeMounts` match `login.common.pod.volumes` / `volumeMounts` |
 
 ### Check 5: Dashboards and scrapes are wired up (skip if Step 8 or 9 was skipped)
 
@@ -912,7 +930,7 @@ behavior, etc. Run the full suite from the host once Checks 1–4 are green:
 ```bash
 ./examples/run-all.sh \
   --ns=tenant-slurm \
-  --login-pod=slurm-login-0 \
+  --login-pod=slurm-login-users-0 \
   --context="$KUBE_CONTEXT"   # gke_<project>_<zone>_<cluster>
 ```
 
@@ -927,8 +945,8 @@ Expected on a 1-GPU GKE cluster after this skill's fixes:
 After the suite finishes, sanity-check there is no leaked state:
 
 ```bash
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- squeue -a
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- sinfo -Nel
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- squeue -a
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- sinfo -Nel
 kubectl get pods -A --no-headers | grep -vE 'Running|Completed' || true
 ```
 
@@ -939,7 +957,7 @@ its own jobs and pods on exit, so anything left behind is a real signal.
 
 ```bash
 # In one terminal:
-kubectl port-forward -n tenant-slurm svc/slurm-login 2222:22 &
+kubectl port-forward -n tenant-slurm svc/slurm-login-users 2222:22 &
 
 # In another:
 ssh -o StrictHostKeyChecking=no -p 2222 "$USER"@localhost id
@@ -952,8 +970,8 @@ compute-pod hostname.
 | Failure | Action |
 |---------|--------|
 | `Permission denied (publickey)` | Re-run Step 10 with the correct `--ssh-key` value |
-| `srun: error: ...Invalid user id` | Compute pods don't know about the user. Either set `compute.extraUsers` in `helm-values/gke/slurm-values.yaml` and `helm upgrade`, or migrate to `configure-sunk-authentik-sssd` |
-| `port-forward` cannot connect | Confirm `login.service.type` is `ClusterIP` (default) and the login pod is Running |
+| `srun: error: ...Invalid user id` | Compute pods don't know about the user. Move to directory users with `configure-sunk-user-auth` (nsscache), which gives every pod the same UIDs |
+| `port-forward` cannot connect | Confirm `login.common.service.type` is `ClusterIP` (default) and the login pod is Running |
 
 ## Minimum Resource Requirements
 
@@ -963,17 +981,18 @@ At least **2x e2-standard-4** (4 vCPU, 16 GiB each). Provides ~7.8 allocatable C
 
 | Pod | CPU request | Memory limit |
 |-----|-------------|--------------|
-| slurmctld | 500m | 2Gi |
+| slurmctld | 250m | 1Gi |
 | slurmdbd | 100m | 512Mi |
 | slurmrestd | 100m | 512Mi |
-| slurm-login | 250m | 1Gi |
-| syncer | 100m | 256Mi |
+| slurm-login-users | 250m | 2Gi |
+| syncer | 100m | 512Mi |
+| scheduler | 100m | 512Mi |
 | SUNK operator | 250m | 1Gi |
 | NFS server | 100m | 256Mi |
-| MOCO MySQL | 250m | 1Gi |
-| 2x CPU compute pods | 500m | 1Gi |
+| MOCO MySQL | 100m | 1Gi |
+| 2x CPU compute pods | 2 | 24Gi |
 | GKE system pods | ~500m | ~1Gi |
-| **Total** | **~2.7 CPU** | **~8.8 Gi** |
+| **Total** | **~3.9 CPU** | **~32 Gi** (limits; they overcommit the ~26 GiB allocatable) |
 
 ### Storage
 
@@ -1003,7 +1022,7 @@ Use `slurm-values-minimal.yaml` for dev/test and `slurm-values-full.yaml` for pr
 | **slurmConfig.DefMemPerCPU** | 100 | 4096 |
 | **nsscache** | disabled | enabled (with LDAP) |
 | **GPU workers** | disabled | enabled |
-| **login.service.type** | ClusterIP | LoadBalancer |
+| **login.common.service.type** | ClusterIP | LoadBalancer |
 
 ## Troubleshooting
 
@@ -1015,16 +1034,16 @@ Use `slurm-values-minimal.yaml` for dev/test and `slurm-values-full.yaml` for pr
 | Compute pod stuck `Init:CreateContainerError`, `apparmor profile not found enroot` | COS enforces AppArmor, chart default annotation references a profile COS doesn't ship | Ensure `compute.pyxis.appArmorProfile: unconfined` is in your values. If it still fails, flip `compute.pyxis.enabled: false` and accept that `--container-image` is unavailable |
 | Negative DefMemPerCPU, slurmd won't register | Default 4Gi reservedMemory exceeds node capacity | Set `compute.reservedMemory: "0"` and lower `slurmConfig.DefMemPerCPU` |
 | Compute pods stuck in Pending | Node group not enabled | Set `compute.nodes.<name>.enabled: true` |
+| NodeSet rejected: "either nodeSelector or nodeAffinity must be set" | `compute.nodes.<name>.affinity` missing | Set a node affinity on every NodeSet; the chart does not read `nodeSelector` under `compute.nodes` |
 | NFS pod CrashLoopBackOff | Wrong NFS image for GKE COS nodes | Use `itsthenetwork/nfs-server-alpine:12` only |
 | Pods evicted from compute nodes unexpectedly | Lock taint applied, pods lack toleration | Add lock taint toleration to every affected pod |
-| Helm install fails with CRD errors | Monitoring CRDs (PodMonitor, VMPodScrape) not installed | Disable `podMonitor` and `vmPodScrape` on all components |
+| `ImagePullBackOff` on `sunk-controller-manager`, `slurm-syncer` or `slurm-scheduler` | `sunk-registry` pull secret missing in that namespace, or the image still points at the CoreWeave-internal registry | Create the secret in `sunk` and `tenant-slurm` (Step 2); confirm `operator.image.repository` and `slurmCluster.spec.sunkImage.repository` are `sunk.cwcr.io/operator` |
 | MySQL pods fail to start | MOCO controller evicted or cert-manager broken | Run `infrastructure/gke/patch-gke-tolerations.sh`, verify cert-manager pods are running |
-| Slurm chart pulls fail (image not found) | `global.cks` defaults to true (CoreWeave registry) | Set `global.cks: false` |
-| Chart applies CoreWeave node affinity | Base values not loaded, or override stripped | Confirm `helm-values/base/slurm-values.yaml` is in `-f`. If not, append `--set-json 'global.nodeSelector.affinity=null'` |
+| Chart applies CoreWeave node affinity | Base values not loaded, or override stripped | Confirm `helm-values/base/slurm-values.yaml` is in `-f`. If not, append `--set-json 'slurmCluster.spec.affinity=null'` |
 | DNS resolution fails inside pods | kube-dns evicted by lock taint | Run `infrastructure/gke/patch-gke-tolerations.sh` |
-| Login Service fails to create | `externalTrafficPolicy: Local` on ClusterIP | Set `login.service.externalTrafficPolicy: ""` |
+| No login pod or login Service | `login.groups` is empty | Declare a group under `login.groups` (the kit uses `users`, giving `slurm-login-users-0`) |
 | Controller PVC stuck in Pending | No StorageClass set, GKE has no matching default | Set `controller.stateVolume.storageClassName: premium-rwo` |
-| Syncer/scheduler show `CreateContainerConfigError` | Secret-job has not completed yet (normal) | Wait 2-3 min for `slurm-secret-job` to complete; do not delete pods |
+| Syncer/scheduler/hooksapi show `CreateContainerConfigError` | `slurm-jwt-secret-job` has not created the `slurm-syncer` Secret yet (normal) | Wait a few minutes; do not delete pods. Check progress with `kubectl get slurmcluster -n tenant-slurm` |
 | `gcloud container clusters create` fails with `--num-nodes=0` | GKE requires at least 1 node | Use `--num-nodes=$CPU_NODE_COUNT` (minimum 1) |
 
 ## Generalizing to Other Environments
@@ -1039,8 +1058,8 @@ The specific values in this skill (e2-standard-4, cpu-4 pool name, premium-rwo, 
 
 The core principles that apply regardless of scale:
 1. The lock taint must be tolerated by every pod on compute nodes.
-2. CoreWeave-specific features (device plugin, scheduler, autoPartition, cacheDropper) must be disabled.
-3. `global.cks: false` is always required outside CoreWeave.
+2. CoreWeave-specific defaults must be overridden: the SUNK device plugin and `compute.cacheDropper` off, and `slurmCluster.spec.affinity` plus every NodeSet affinity pointed at your own node labels.
+3. `sunk.cwcr.io/operator` with the `sunk-registry` pull secret (`operator.image.repository`, `slurmCluster.spec.sunkImage.repository`) and `accounting.database.backend: moco` are always required outside CoreWeave.
 4. NFS or another RWX filesystem is required for shared `/home`.
 5. Compute node groups must be explicitly enabled (`enabled: true`).
 

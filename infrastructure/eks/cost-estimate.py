@@ -149,7 +149,7 @@ def estimate_fixed() -> list[dict]:
          "daily": EKS_CONTROL_PLANE_HOURLY * HOURS_PER_DAY, "note": "EKS managed control plane"},
         {"kind": "nat-gateway", "name": "nat", "hourly": NAT_GATEWAY_HOURLY,
          "daily": NAT_GATEWAY_HOURLY * HOURS_PER_DAY, "note": "eksctl default NAT gateway (1 AZ)"},
-        {"kind": "nlb", "name": "slurm-login", "hourly": NLB_HOURLY,
+        {"kind": "nlb", "name": "slurm-login-users", "hourly": NLB_HOURLY,
          "daily": NLB_HOURLY * HOURS_PER_DAY, "note": "Login service LoadBalancer"},
     ]
 

@@ -9,17 +9,21 @@ SUNK monitoring uses four components that feed into your monitoring platform (Pr
 | Component | What it provides | How it reaches your monitoring stack |
 |-----------|-----------------|--------------------------------------|
 | **DCGM Exporter** | GPU utilization, temperature, power, VRAM, PCIe, SM/tensor activity | Prometheus scrape (PodMonitor, ServiceMonitor, or provider-managed scraping) |
-| **SUNK Syncer** | Slurm node states, job counts, queue depth, scheduler cycles, partition resources | Prometheus scrape on `:8080/metrics` |
+| **SUNK Syncer** | Slurm node states, job counts, queue depth, scheduler cycles, partition resources | Prometheus scrape on `:8080/metrics` (Deployment `slurm-syncer` in the Slurm namespace) |
 | **GCM Health Checks** | GPU hardware validation (XID, ECC, NVLink, DCGM diag, zombies) | NPD node conditions + Prometheus problem_gauge/problem_counter |
 | **Dashboards** | Visualization | Provider-specific (Cloud Monitoring JSON, Grafana dashboards, etc.) |
 
 ## Step 1: Syncer Metrics
 
-The SUNK syncer exports Slurm metrics on port 8080. Create a monitoring CRD (PodMonitoring, PodMonitor, etc.) so your Prometheus-compatible system scrapes it.
+The SUNK syncer exports Slurm metrics on port 8080. It is a per-cluster Deployment (`slurm-syncer`) in the Slurm namespace (`tenant-slurm`), not in the operator namespace. Create a monitoring CRD (PodMonitoring, PodMonitor, etc.) in that namespace so your Prometheus-compatible system scrapes it.
 
 ```bash
 kubectl apply -f infrastructure/observability/syncer-podmonitoring.yaml
 ```
+
+The SUNK 8.x charts have no PodMonitor toggle. The operator creates VMPodScrape objects itself when that CRD is installed; for any other stack you create the scrape resource yourself, as above.
+
+> The syncer metrics endpoint (port, path and the scrape target used by `syncer-podmonitoring.yaml`) has not been re-verified on SUNK 8.x. If the scrape returns nothing, check the ports and labels on the `slurm-syncer` pod.
 
 ### Key Syncer Metrics
 
@@ -55,7 +59,7 @@ Dashboards are provided in `infrastructure/observability/` and vary by provider.
 
 ### Multi-Cluster
 
-When multiple SUNK clusters report to the same monitoring backend, the `cluster` label differentiates data. Set `clusterName` in your slurm-values.yaml to a unique value for each cluster.
+When multiple SUNK clusters report to the same monitoring backend, the `cluster` label differentiates data. In SUNK 8.x the Slurm cluster name is the Helm release name of the slurm chart (`slurm` in the deployment guides), so install each cluster under a unique release name.
 
 ## Step 4: GCM GPU Health Checks (Optional)
 
@@ -92,7 +96,7 @@ GCM metrics (`problem_gauge`, `problem_counter`) appear in your dashboards under
 
 | Issue | Cause | Fix |
 |-------|-------|-----|
-| No syncer metrics | PodMonitoring label mismatch | Label is `app.kubernetes.io/name: sunk-syncer` |
+| No syncer metrics | PodMonitoring label or namespace mismatch | Label is `app.kubernetes.io/name: sunk-syncer`; the syncer pod runs in the Slurm namespace |
 | No DCGM metrics | No GPU nodes or DCGM not deployed | DCGM only runs on GPU nodes; verify DaemonSet is present |
 | GCM checks failing | Missing NVIDIA libs | Run provider-specific GCM patch script |
 | Dashboard shows no data | Ingestion lag | Wait 2-3 minutes |

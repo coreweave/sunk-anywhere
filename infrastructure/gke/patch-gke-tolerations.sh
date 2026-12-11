@@ -124,6 +124,9 @@ patch_statefulset kube-state-metrics gke-managed-cim
 # MOCO MySQLCluster CR -- strategic merge is NOT registered on this CRD's
 # podTemplate, so we read-merge-write via a JSON merge patch. Any
 # pre-existing tolerations on the CR are preserved.
+# NOTE: not validated on SUNK 8.x. The MySQLCluster (`slurm`) is created by
+# the SUNK operator from `database.mysqlCluster` in 8.x, so a manual patch to
+# it may be reverted.
 echo ""
 echo "Patching MOCO MySQLCluster resources in tenant-slurm..."
 MC_RESOURCES=$(kubectl get mysqlcluster -n tenant-slurm -o name 2>/dev/null || true)

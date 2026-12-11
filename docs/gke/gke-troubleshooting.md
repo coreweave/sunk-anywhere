@@ -35,7 +35,7 @@ kubectl get pods -n kube-system -l k8s-app=konnectivity-agent -o wide
 **Fix:** Run `bash infrastructure/patch-gke-tolerations.sh`. Then test:
 
 ```bash
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- nslookup kubernetes.default
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- nslookup kubernetes.default
 ```
 
 ### Certificate errors from MOCO or webhooks
@@ -306,18 +306,23 @@ controller:
 For production, replace the userspace NFS with a managed Filestore instance:
 
 1. Create a Filestore instance in the same VPC/region as your GKE cluster.
-2. Update `global.volumes` and `global.volumeMounts` in slurm-values.yaml:
+2. Point the `shared-home` volume at Filestore in slurm-values.yaml. The volume is mounted separately on login and compute pods, so set it in both places (the `/home` volumeMounts in the base values stay as they are):
 
 ```yaml
-global:
+login:
+  common:
+    pod:
+      volumes:
+        - name: shared-home
+          nfs:
+            server: <FILESTORE_IP>       # e.g., 10.0.0.2
+            path: /vol1                   # Filestore share name
+compute:
   volumes:
     - name: shared-home
       nfs:
-        server: <FILESTORE_IP>       # e.g., 10.0.0.2
-        path: /vol1                   # Filestore share name
-  volumeMounts:
-    - name: shared-home
-      mountPath: /home
+        server: <FILESTORE_IP>
+        path: /vol1
 ```
 
 3. Skip deploying `infrastructure/nfs-server.yaml`.

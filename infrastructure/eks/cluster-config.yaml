@@ -62,12 +62,12 @@ managedNodeGroups:
   # still work. If you need custom labels, use an unreserved key.
   - name: cpu-control
     instanceType: m5.large
-    # 3 nodes (not 2): slurm-controller + slurm-login + slurm-scheduler +
+    # 3 nodes (not 2): slurm-controller + slurm-login-users + slurm-scheduler +
     # slurm-syncer + slurm-accounting + moco-slurm-0 + sunk-controller-manager
     # + nfs-server cumulatively want >~3.5 vCPU after kube-system overhead. At
     # 2 m5.large (4 vCPU total) we repeatedly hit "Insufficient cpu" with
-    # scheduler stuck Pending. Third node adds headroom for pod-scheduler +
-    # sunkScheduler without blowing the budget (+ $2.30/day on-demand).
+    # scheduler stuck Pending. Third node adds headroom for the pod scheduler
+    # without blowing the budget (+ $2.30/day on-demand).
     desiredCapacity: 3
     minSize: 3
     maxSize: 3

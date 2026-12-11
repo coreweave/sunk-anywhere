@@ -41,7 +41,7 @@ EKS default StorageClass is `gp2`. The cluster bootstrap (`create-cluster.sh`) p
 
 | Namespace | Contents |
 |-----------|----------|
-| `sunk` | SUNK operator (coreweave/sunk chart) |
+| `sunk` | SUNK operator (`sunk` chart) |
 | `tenant-slurm` | Slurm chart (controller, MOCO MySQL cluster, login, compute, syncer, scheduler, NFS server pod). Name is load-bearing: `helm-values/base/slurm-values.yaml` hardcodes `nfs-server.tenant-slurm.svc.cluster.local`. |
 | `monitoring` | kube-prometheus-stack (Prometheus, Grafana, Alertmanager), PodMonitors, DCGM ServiceMonitor |
 | `cert-manager` | cert-manager (CRDs, webhook, cainjector) |
@@ -92,8 +92,8 @@ Default region: `us-east-1` (cheapest, broadest instance availability). Bootstra
 | Kubernetes / EKS | 1.30 |
 | EKS AMI (CPU) | AmazonLinux2-EKS-1.30 |
 | EKS AMI (GPU) | AmazonLinux2-EKS-1.30-GPU |
-| SUNK chart | 7.3.0 |
-| Slurm image | `v25.05.3-coreweave.5-ubuntu22.04` |
+| SUNK chart (`sunk` and `slurm`) | 8.3.0 |
+| Slurm image | `v25.11.8-coreweave.2-ubuntu24.04` |
 | cert-manager | v1.15+ |
 | MOCO | 0.22+ |
 | aws-load-balancer-controller | 2.8+ |

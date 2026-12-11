@@ -8,13 +8,13 @@
 # time and assert neither interferes with the other.
 #
 # Orchestrator-side script: must be invoked from the host (where kubectl works),
-# NOT from inside slurm-login-0. run-all.sh handles both call sites.
+# NOT from inside slurm-login-users-0. run-all.sh handles both call sites.
 #
-# Precondition: kubectl available, slurm-login-0 pod up, >=1 node in $PARTITION.
+# Precondition: kubectl available, slurm-login-users-0 pod up, >=1 node in $PARTITION.
 # Exit codes: 0 PASS, 1 FAIL, 2 SKIPPED.
 
 NS="${NS:-tenant-slurm}"
-LOGIN_POD="${LOGIN_POD:-slurm-login-0}"
+LOGIN_POD="${LOGIN_POD:-slurm-login-users-0}"
 LOGIN_CTR="${LOGIN_CTR:-sshd}"
 PARTITION="${PARTITION:-cpu-workers}"
 TIMEOUT="${TIMEOUT:-180}"

@@ -11,12 +11,12 @@
 # `bash infrastructure/gke/patch-gcm-for-gke.sh` to mount the NVIDIA
 # libraries from the GKE driver path.
 #
-# `healthChecks.cluster` should match the SUNK clusterName used in the
-# Slurm chart values (default `sunk` per `helm-values/gke/slurm-values.yaml`).
+# `healthChecks.cluster` should match the Slurm cluster name. In SUNK 8.x that
+# is the Helm release name of the slurm chart (`slurm` in the deployment guide).
 
 healthChecks:
   enabled: true
-  cluster: sunk
+  cluster: slurm
   gpuCount: 1
   prometheus:
     # GKE runs its own NPD on 20256/20257, so use a different port

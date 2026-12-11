@@ -25,7 +25,8 @@ non-obvious tradeoffs.
   default kubelet `cgroup-namespace=host`. Evidence: 7-cell test campaign
   (cells 3a-3g, see [Tested alternatives](#tested-alternatives-2026-04-28)).
 - **GKE COS**: capabilities-only is the target; smoke test pending. Pyxis is
-  off by default until we ship an AppArmor profile loader.
+  on with `compute.pyxis.appArmorProfile: unconfined` (COS does not ship
+  the `enroot` AppArmor profile) and the seccomp-installer DaemonSet.
 - **Generic K8s / BYO Ubuntu / k3s**: capabilities-only is the target;
   smoke test pending. k3s defaults to `cgroup-namespace=pod`, which is why
   customers running k3s report unprivileged slurmd works for them.
@@ -39,8 +40,8 @@ inside the trust circle.
 
 **In the trust circle:**
 
-- The slurmd container image (pulled from GHCR, pinned tag in
-  `helm-values/base/slurm-values.yaml`)
+- The slurmd container image (pulled from GHCR at the Slurm version the
+  chart release pairs with; the values files do not pin a tag)
 - Every Linux/LDAP user with a shell on the login pod
 - Every container image users `srun --container-image=` with
 - IRSA / pod-identity / workload-identity credentials attached to the
@@ -108,7 +109,7 @@ as any traditional Slurm HPC cluster with privileged-root `slurmd`.
 | Cloud | Default posture | Why | Evidence |
 |---|---|---|---|
 | **EKS AL2023** | privileged-default (`privileged: true`, caps `SYS_NICE`/`SYS_ADMIN`/`SYS_PTRACE`/`SYSLOG`, AppArmor off, custom seccomp off, Slurm `Constrain*` off) | AL2023's stock kubelet runs pods with `cgroup-namespace=host`, which read-only-mounts `/sys/fs/cgroup` into unprivileged containers. slurmd writes `/sys/fs/cgroup/system{,.slice}` unconditionally at startup, so any unprivileged variant crashes with `EROFS` before serving. Adding caps does not unlock the read-only mount; bind-mounting a writable cgroup just exposes the host-pid-namespace mismatch instead. | Cells 3a-3g in [Tested alternatives](#tested-alternatives-2026-04-28) |
-| **GKE COS** | capabilities-only (target) — TBD pending smoke test | GKE COS does not expose the same cgroup-namespace problem as EKS AL2023 in our scoping notes, and pyxis is off by default on GKE today (the COS AppArmor profile for enroot is not preinstalled, so the chart's `localhost/enroot` annotation would block admission). | Smoke test scheduled separately |
+| **GKE COS** | capabilities-only (target) - TBD pending smoke test | GKE COS does not expose the same cgroup-namespace problem as EKS AL2023 in our scoping notes, and the GKE overlay runs pyxis with `compute.pyxis.appArmorProfile: unconfined` (the COS AppArmor profile for enroot is not preinstalled, so the operator's default `localhost/enroot` annotation would block admission) and the seccomp profile from the seccomp-installer DaemonSet. | Smoke test scheduled separately |
 | **Generic K8s / BYO Ubuntu / k3s** | capabilities-only (target) — TBD pending smoke test. Customers running k3s on Ubuntu 24.04 today report unprivileged slurmd works | k3s defaults to `cgroup-namespace=pod`, which gives the slurmd container its own writable cgroup view; the EKS-AL2023 EROFS problem does not appear there. Ubuntu 24.04 is required for the NVIDIA enroot AppArmor profile (it uses `abi <abi/4.0>`, which AppArmor 3.x on Ubuntu 22.04 cannot parse). | Smoke test scheduled separately |
 
 > The "TBD" rows above represent the goal — capabilities-only without
@@ -123,9 +124,9 @@ as any traditional Slurm HPC cluster with privileged-root `slurmd`.
 `compute.cacheDropper.enabled: true` reintroduces a privileged container
 into the compute pod. It runs as root and writes to host caches. Customers
 who flip it on are explicitly opting back into a privileged surface for the
-sake of cache-clearing benchmarks. **Default is `false` in both
-`helm-values/base/slurm-values.yaml` and the EKS overlay**, so out of the
-box the privileged surface is bounded to slurmd itself.
+sake of cache-clearing benchmarks. **Default is `false` in
+`helm-values/base/slurm-values.yaml` and no provider overlay turns it on**,
+so out of the box the privileged surface is bounded to slurmd itself.
 
 **Default-off limits the privileged-container blast radius** to slurmd
 itself; turning the cache-dropper on roughly doubles it. If you are running
@@ -164,7 +165,8 @@ no privileged, AppArmor on" today.
 
 The canonical CoreWeave AppArmor profile is vendored at
 `infrastructure/universal/apparmor-profiles/enroot.profile` (profile name:
-`enroot`, matching the chart's `localhost/enroot` annotation).
+`enroot`, matching the `localhost/enroot` annotation the operator applies
+by default when pyxis is enabled).
 `infrastructure/universal/apparmor-installer-daemonset.yaml` ships a
 DaemonSet that installs it onto each node and reloads `apparmor_parser`;
 it is a no-op on hosts without `apparmor_parser` (AL2/AL2023/Bottlerocket).
@@ -299,10 +301,10 @@ Resolution, matching the customer production pattern:
 slurmConfig:
   cgroupConfig:
     CgroupPlugin: cgroup/v2
-    IgnoreSystemd: yes
-    ConstrainCores: no
-    ConstrainDevices: no
-    ConstrainRAMSpace: no
+    IgnoreSystemd: "yes"
+    ConstrainCores: "no"
+    ConstrainDevices: "no"
+    ConstrainRAMSpace: "no"
 ```
 
 **Consequence**: Slurm does not enforce CPU / memory / GPU limits per task.

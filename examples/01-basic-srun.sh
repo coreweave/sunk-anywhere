@@ -10,8 +10,8 @@
 # Exit codes: 0 PASS, 1 FAIL, 2 SKIPPED.
 # Works on EKS and GKE. Override PARTITION/TIMEOUT via env vars.
 #
-# Runs inside slurm-login-0 sshd container.
-#   kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- bash /home/examples/01-basic-srun.sh
+# Runs inside slurm-login-users-0 sshd container.
+#   kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- bash /home/examples/01-basic-srun.sh
 
 PARTITION="${PARTITION:-cpu-workers}"
 TIMEOUT="${TIMEOUT:-60}"

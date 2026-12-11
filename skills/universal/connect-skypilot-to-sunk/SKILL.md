@@ -16,7 +16,7 @@ This skill walks through connecting SkyPilot to one or more SUNK clusters so you
 ## Prerequisites
 
 - A running SUNK cluster with working compute nodes (`sinfo` shows nodes in `idle` state)
-- User authentication configured (SSSD, manual `useradd`, or SCIM), or manual user creation on the login node
+- User authentication configured (nsscache with LDAP or SCIM, or manual `useradd`), or manual user creation on the login node
 - SSH access to the login node (via port-forward or LoadBalancer)
 - Python 3.10+ on the local machine
 - `kubectl` access to the cluster running SUNK
@@ -38,25 +38,26 @@ You need SSH connectivity from your local machine to the Slurm login node. Pick 
 ### Option A: Port-Forward (dev/test)
 
 ```bash
-kubectl port-forward -n tenant-slurm svc/slurm-login 2222:22 &
+kubectl port-forward -n tenant-slurm svc/slurm-login-users 2222:22 &
 ```
 
 This maps `localhost:2222` to the login node's SSH port. Quick for development but requires the port-forward process to stay running.
 
 ### Option B: LoadBalancer (production)
 
-Set `login.service.type: LoadBalancer` in your provider's `helm-values/<provider>/slurm-values.yaml`, then upgrade:
+Set `login.common.service.type: LoadBalancer` in your provider's `helm-values/<provider>/slurm-values.yaml`, then upgrade (use the SUNK version that is already deployed):
 
 ```bash
-helm upgrade slurm coreweave/slurm \
-  -n tenant-slurm -f helm-values/<provider>/slurm-values.yaml \
-  --set-json 'global.nodeSelector.affinity=null'
+helm upgrade slurm oci://sunk.cwcr.io/charts/slurm --version "${SUNK_VERSION:-8.3.0}" \
+  -n tenant-slurm \
+  -f helm-values/base/slurm-values.yaml \
+  -f helm-values/<provider>/slurm-values.yaml
 ```
 
 Get the external IP:
 
 ```bash
-kubectl get svc -n tenant-slurm slurm-login -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+kubectl get svc -n tenant-slurm slurm-login-users -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
 ```
 
 ### Set Up SSH Keys on the Login Node
@@ -64,7 +65,7 @@ kubectl get svc -n tenant-slurm slurm-login -o jsonpath='{.status.loadBalancer.i
 Inject your public key into the login node for your user:
 
 ```bash
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- bash -c '
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- bash -c '
   mkdir -p /home/USERNAME/.ssh
   echo "YOUR_SSH_PUBLIC_KEY" > /home/USERNAME/.ssh/authorized_keys
   chown -R UID:GID /home/USERNAME
@@ -78,7 +79,7 @@ Replace `USERNAME`, `YOUR_SSH_PUBLIC_KEY`, `UID`, and `GID` with actual values. 
 SkyPilot requires `.bashrc` and `.bash_profile` to exist. Create them if missing:
 
 ```bash
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- su - USERNAME -c 'touch ~/.bashrc ~/.bash_profile'
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- su - USERNAME -c 'touch ~/.bashrc ~/.bash_profile'
 ```
 
 ## Step 3: Configure SkyPilot
@@ -214,14 +215,14 @@ CoreWeave clusters use SSSD (`sss_ssh_authorizedkeys`) for key lookup, but OpenS
 **Critical**: On CoreWeave clusters, the home directory is usually `/mnt/home/USERNAME`, NOT `/home/USERNAME`. Always verify the actual path:
 
 ```bash
-kubectl --context=CW_CONTEXT exec -n tenant-slurm slurm-login-0 -c sshd -- \
+kubectl --context=CW_CONTEXT exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   getent passwd USERNAME | cut -d: -f6
 ```
 
 Place your SSH key at the correct path:
 
 ```bash
-kubectl --context=CW_CONTEXT exec -n tenant-slurm slurm-login-0 -c sshd -- bash -c '
+kubectl --context=CW_CONTEXT exec -n tenant-slurm slurm-login-users-0 -c sshd -- bash -c '
   HOMEDIR=$(getent passwd USERNAME | cut -d: -f6)
   mkdir -p $HOMEDIR/.ssh
   echo "YOUR_PUBLIC_KEY" >> $HOMEDIR/.ssh/authorized_keys
@@ -234,7 +235,7 @@ kubectl --context=CW_CONTEXT exec -n tenant-slurm slurm-login-0 -c sshd -- bash 
 Also ensure the home directory itself is owned by the user (not root). OpenSSH's `StrictModes` rejects keys when parent directory ownership is wrong:
 
 ```bash
-kubectl --context=CW_CONTEXT exec -n tenant-slurm slurm-login-0 -c sshd -- bash -c '
+kubectl --context=CW_CONTEXT exec -n tenant-slurm slurm-login-users-0 -c sshd -- bash -c '
   HOMEDIR=$(getent passwd USERNAME | cut -d: -f6)
   chown UID:GID $HOMEDIR
 '

@@ -80,13 +80,16 @@ gcloud container node-pools update $GPU_POOL \
 
 ## Step 2: NVIDIA Driver Path Setup
 
-GKE mounts NVIDIA drivers at `/usr/local/nvidia` AFTER the container starts. The slurmd process needs these libraries in ldconfig and the binaries in PATH. Add an s6 oneshot at the `compute` level in `helm-values/gke/slurm-values.yaml`:
+GKE mounts NVIDIA drivers at `/usr/local/nvidia` AFTER the container starts. The slurmd process needs these libraries in ldconfig and the binaries in PATH. `helm-values/gke/slurm-values.yaml` already ships an s6 oneshot for this at the `compute` level; confirm it is present:
 
 ```yaml
 compute:
   s6:
     nvidia-setup:
       type: oneshot
+      # 8.x rejects a script oneshot without timeoutUp
+      timeoutUp: 0
+      timeoutDown: 0
       script: |
         #!/usr/bin/env bash
         if [ -d /usr/local/nvidia/lib64 ]; then
@@ -104,16 +107,13 @@ compute:
 
 ## Step 3: GPU Worker Node Configuration
 
-Add the GPU worker definition to `helm-values/gke/slurm-values.yaml` under `compute.nodes`:
+The GPU worker NodeSet is defined under `compute.nodes` across `helm-values/base/slurm-values.yaml` and `helm-values/gke/slurm-values.yaml`. Merged, it looks like this; adjust `replicas`, `gresGpu` and the pool name in the GKE file to match your node pool:
 
 ```yaml
 compute:
   nodes:
-    gpu-workers:
+    gpu-workers:                 # Becomes NodeSet slurm-gpu-workers
       enabled: true
-      image:
-        repository: ghcr.io/coreweave/slurm-containers/controller-extras
-        tag: v25.05.3-coreweave.5-ubuntu22.04
       replicas: 1                # Match your GPU node count
       gresGpu: "l4:1"           # Format: "type:count" -- must match gres.conf
       env:
@@ -123,14 +123,12 @@ compute:
           value: "/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
       resources:
         requests:
-          cpu: 250m
-          memory: 256Mi
+          cpu: "1"
+          memory: 6Gi
           nvidia.com/gpu: "1"    # Request GPU from kubelet
         limits:
-          memory: 512Mi
+          memory: 14Gi
           nvidia.com/gpu: "1"
-      nodeSelector:
-        cloud.google.com/gke-nodepool: gpu
       tolerations:
         - key: nvidia.com/gpu
           operator: Exists
@@ -143,18 +141,42 @@ compute:
                   - key: cloud.google.com/gke-nodepool
                     operator: In
                     values: ["gpu"]
+
+partitions:
+  gpu-workers:
+    enabled: true
+    feature: gpu-workers
 ```
 
 Key points:
 
 - `gresGpu` format is `"type:count"` and must match what you put in `gres.conf` (Step 4).
 - `nvidia.com/gpu` in both requests and limits is required for the kubelet to assign the GPU device to the pod.
-- The `nodeSelector` and `affinity` together ensure GPU workers land on GPU nodes only.
+- The `affinity` ensures GPU workers land on GPU nodes only. It is required: a NodeSet without a node affinity is rejected, and the 8.x chart does not read `nodeSelector` under `compute.nodes`.
 - The `toleration` handles the automatic `nvidia.com/gpu:NoSchedule` taint GKE applies to GPU nodes.
+- No image is pinned: the chart picks the Slurm image for its release, and GPU NodeSets get the CUDA extras image selected by `compute.cudaVersion`.
+- The `gpu-workers` partition is declared under the top-level `partitions` key and selects nodes by the `gpu-workers` feature.
 
-## Step 4: Patch gres.conf (Required After EVERY Helm Upgrade)
+Apply the values:
 
-The SUNK Helm chart hardcodes `gres.conf: AutoDetect=nvml` with NO override mechanism. The SUNK container images lack compile-time NVML support, so autodetection fails silently. You must manually patch the ConfigMap after every `helm install` or `helm upgrade`:
+```bash
+helm upgrade --install slurm oci://sunk.cwcr.io/charts/slurm --version 8.3.0 \
+  -f helm-values/base/slurm-values.yaml \
+  -f helm-values/gke/slurm-values.yaml \
+  -n tenant-slurm
+```
+
+## Step 4: Patch gres.conf (not verified on SUNK 8.x)
+
+> **Not verified on SUNK 8.x.** This procedure predates the 8.x
+> charts. In 8.x the `slurm-slurm-conf` ConfigMap is operator-managed, so a
+> manual patch is expected to be reverted by the operator, and the 8.x
+> replacement procedure has not been tested here. First check whether the GPU
+> node registers on its own (`sinfo` shows it `idle` and
+> `scontrol show node <gpu-pod>` reports `Gres=gpu:l4:1`). Only if it lands in
+> `INVALID_REG` try the steps below, and treat the result as unconfirmed.
+
+The original problem: `gres.conf` is generated with `AutoDetect=nvml`, and if the container image lacks NVML support, autodetection fails silently. The manual workaround patches the ConfigMap after every `helm install` or `helm upgrade`:
 
 ```bash
 # Get the GPU pod name
@@ -171,7 +193,7 @@ kubectl delete pod -n tenant-slurm $GPU_POD
 # resuming, otherwise the node re-drains with
 # "gres/gpu count reported lower than configured (0 < 1)".
 for i in $(seq 1 24); do
-  GRES=$(kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- \
+  GRES=$(kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
     scontrol show node $GPU_POD 2>/dev/null | grep -oE 'Gres=gpu:[^ ]+' | head -1)
   case "$GRES" in
     Gres=gpu:0|Gres=gpu:\(null\)|"") sleep 5 ;;
@@ -179,19 +201,19 @@ for i in $(seq 1 24); do
   esac
 done
 
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   scontrol update NodeName=$GPU_POD State=RESUME
 ```
 
 `infrastructure/gke/sunk-post-upgrade.sh` automates this wait-then-resume
-loop with a 120s per-pod timeout — prefer it over the manual sequence above
-when running after every `helm upgrade`.
+loop with a 120s per-pod timeout. It carries the same caveat: not verified
+on SUNK 8.x.
 
 **The `NodeName` qualifier is CRITICAL.** Without it, the `File=/dev/nvidia0` line applies to ALL nodes, including CPU workers. CPU nodes will crash trying to stat `/dev/nvidia0` which does not exist on them.
 
 For multiple GPUs per node, use device range syntax: `File=/dev/nvidia[0-7]`
 
-**This patch is destroyed on every `helm upgrade`.** Always script it as a post-upgrade step. See `skills/universal/upgrade-sunk` for the automated post-upgrade workflow.
+**A manual patch does not survive a `helm upgrade`,** and in 8.x the operator may revert it at any time. See `skills/universal/upgrade-sunk` for the post-upgrade workflow.
 
 ## Step 5: Label GPU Nodes (For Pod Scheduler)
 
@@ -208,10 +230,10 @@ This maps to the `scheduler.config.scheduler.gpuTypes.NVIDIA_L4: l4` entry in th
 
 ```bash
 # Check node status -- should show "idle", NOT "INVALID_REG" or "DOWN"
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- sinfo
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- sinfo
 
 # Run nvidia-smi through Slurm to confirm end-to-end GPU access
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   srun --partition=gpu-workers --gres=gpu:1 --mem=100 nvidia-smi
 ```
 
@@ -224,7 +246,7 @@ Expected output: NVIDIA GPU information showing driver version, CUDA version, te
 After Step 6 succeeds, run a CUDA compute test to verify the GPU is usable beyond just `nvidia-smi`:
 
 ```bash
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   srun --partition=gpu-workers --gres=gpu:1 --mem=4000 \
   bash -c 'python3 -c "import torch; t=torch.ones(1000,device=\"cuda\"); print(f\"CUDA OK: {t.sum()}\")"'
 ```
@@ -268,11 +290,11 @@ srun --mpi=pmix /usr/bin/all_reduce_perf -b 8 -e 256M -f 2 -g 1
   with at least 2 GPUs (e.g. `g2-standard-24` for 2x L4).
 - Slurm `compute.nodes.gpu-workers.replicas: 2` (in
   `helm-values/gke/slurm-values.yaml`) when scaling out across two
-  1-GPU nodes — the chart needs one Slurm worker pod per GPU node.
-- `infrastructure/gke/sunk-post-upgrade.sh` rerun after scaling so
-  `gres.conf` has one
+  1-GPU nodes: the chart needs one Slurm worker pod per GPU node.
+- If the Step 4 gres.conf workaround was needed, `gres.conf` needs one
   `NodeName=<gpu-pod> Name=gpu Type=<type> File=/dev/nvidia0` line per GPU
-  worker pod. Without this, scontrol shows the new worker but Slurm
+  worker pod (`infrastructure/gke/sunk-post-upgrade.sh`, not verified on
+  SUNK 8.x). Without this, scontrol shows the new worker but Slurm
   cannot route a GPU to it.
 - `hostNetwork: true` on compute pods (required for NCCL socket transport
   on GKE, no InfiniBand).
@@ -334,12 +356,12 @@ When changing GPU types, update ALL of the following consistently:
 | Problem | Cause | Fix |
 |---------|-------|-----|
 | `nvidia-smi: command not found` | s6 nvidia-setup script missing or `/usr/local/nvidia` not mounted | Verify `gpu-driver-version=default` on node pool. Check s6 config is at `compute.s6`, not per-node. Exec into pod and check if `/usr/local/nvidia/lib64` exists. |
-| GPU node stuck in `INVALID_REG` | gres.conf mismatch between what Slurm expects and what the node reports | Patch gres.conf (Step 4), delete the GPU pod, then `scontrol update State=RESUME`. |
+| GPU node stuck in `INVALID_REG` | gres.conf mismatch between what Slurm expects and what the node reports | See Step 4 (not verified on SUNK 8.x): patch gres.conf, delete the GPU pod, then `scontrol update State=RESUME`. |
 | `error: can't stat /dev/nvidia0` on CPU nodes | gres.conf `File=` line missing `NodeName` qualifier | Add `NodeName=$GPU_POD` prefix to the gres.conf entry so it only applies to GPU pods. |
 | NVML autodetect silently fails | SUNK container images lack compile-time NVML | Expected behavior. Always use explicit `NodeName ... File=/dev/nvidia0` entries. |
 | GPU quota exceeded during node pool update | GKE tries to create a surge node | Use `--max-surge-upgrade=0 --max-unavailable-upgrade=1` on node pool create/update. |
 | GPU driver not installed on node | Node pool created without `gpu-driver-version=default` | Update the node pool with `gcloud container node-pools update` adding the accelerator flag with `gpu-driver-version=default`. |
-| Pod stuck `Pending` with `Insufficient nvidia.com/gpu` | No GPU capacity or nodeSelector mismatch | Check `kubectl describe node` for allocatable GPUs. Verify `nodeSelector` matches pool label. |
+| Pod stuck `Pending` with `Insufficient nvidia.com/gpu` | No GPU capacity or node affinity mismatch | Check `kubectl describe node` for allocatable GPUs. Verify `compute.nodes.gpu-workers.affinity` matches the pool label. |
 | GPU jobs hang or produce CUDA errors | `LD_LIBRARY_PATH` not set | Verify env vars in compute node config (Step 3) include `/usr/local/nvidia/lib64`. |
-| gres.conf reset after helm upgrade | Chart overwrites the ConfigMap | Re-run the gres.conf patch (Step 4) after every `helm upgrade`. Script it. |
+| gres.conf reset after helm upgrade | The ConfigMap is regenerated (operator-managed in 8.x) | See Step 4. A manual gres.conf patch is not verified on SUNK 8.x. |
 | Node shows `DOWN` after pod restart | Slurm controller hasn't resumed the node | Run `scontrol update NodeName=$GPU_POD State=RESUME` from the login node. |

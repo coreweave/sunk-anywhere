@@ -12,15 +12,17 @@ description: |
 
 # Configure SUNK User Authentication (OpenLDAP + nsscache)
 
-Deploy OpenLDAP as the POSIX user/group directory and configure the SUNK Helm chart's nsscache integration to sync users and SSH public keys into all Slurm pods. This enables password-less SSH login to SUNK login nodes.
+Deploy OpenLDAP as the POSIX user/group directory and configure SUNK's nsscache integration (the `nsscache` block of the slurm chart values) to sync users and SSH public keys into all Slurm pods. This enables password-less SSH login to SUNK login nodes.
 
 > **Companion guide:** For a conceptual overview of the provisioning pipeline, alternative directory backends (existing LDAP/AD, SCIM), SSH key lifecycle management, and end-to-end SSH verification, see [`user-provisioning.md`](../../../docs/universal/user-provisioning.md). For a non-LDAP single-user path (useful for first verification), see [`bootstrap-sunk-local-user`](../bootstrap-sunk-local-user/SKILL.md).
 
 ## Prerequisites
 
 - Base SUNK deployed and healthy (see your provider's deploy skill under `skills/<provider>/`)
-- Slurm login node accessible via `kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- bash`
-- Helm repo `coreweave/slurm` available and your provider's `helm-values/<provider>/slurm-values.yaml` exists
+- Slurm login node accessible via `kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- bash`
+- Logged in to the chart registry (`helm registry login sunk.cwcr.io`, see your provider's deploy skill) and your provider's `helm-values/<provider>/slurm-values.yaml` exists
+
+On SUNK 8.x nsscache is the only directory integration (SSSD was removed in 8.0). The operator runs it as the Deployment `slurm-nsscache` and generates `nsswitch.conf` itself. The kit's base values set `nsscache.enabled: false`, so this skill turns it on.
 
 ## Step 1: Deploy OpenLDAP
 
@@ -179,7 +181,7 @@ You should see each user's `uid` and `uidNumber` in the output. If the search re
 
 ## Step 2: Create LDAP Secret
 
-nsscache needs credentials to bind to LDAP. Create a secret with the readonly password:
+nsscache needs credentials to bind to LDAP. Create a secret with the readonly password. For an LDAP source the key must be named `nsscache-ldap-password`:
 
 ```bash
 kubectl create secret generic nsscache-ldap-credentials \
@@ -189,32 +191,26 @@ kubectl create secret generic nsscache-ldap-credentials \
 
 ## Step 3: Enable nsscache in slurm-values.yaml
 
-Add the following block to your provider's `helm-values/<provider>/slurm-values.yaml`:
+Add the following block to your provider's `helm-values/<provider>/slurm-values.yaml`. It overrides the `nsscache` block in `helm-values/base/slurm-values.yaml` (which is disabled and has no `sshkey` map):
 
 ```yaml
 nsscache:
   enabled: true
   existingSecret: nsscache-ldap-credentials
-  cronJobSchedule: "* * * * *"
-  tolerations:
-    - key: sunk.coreweave.com/lock
-      operator: Exists
-      effect: NoExecute
-  resources:
-    requests: {cpu: 50m, memory: 64Mi}
-    limits: {memory: 256Mi}
+  # Seconds between directory fetches
+  fetchInterval: 60
   sudoGroups:
     - slurm-admins
   nsscacheConfig:
     default:
       source: ldap
       cache: files
-      maps: [passwd, shadow, group, sshkey]
+      maps: "passwd,shadow,group,sshkey"
       timestamp_dir: /var/lib/nsscache
       ldap_uri: "ldap://openldap.tenant-slurm.svc.cluster.local:389"
       ldap_base: "dc=example,dc=local"
       ldap_bind_dn: "cn=readonly,dc=example,dc=local"
-      ldap_rfc2307bis: 0
+      ldap_rfc2307bis: "0"
       ldap_default_shell: "/bin/bash"
       ldap_scope: sub
       files_dir: /etc/nsscache
@@ -227,45 +223,51 @@ nsscache:
       ldap_filter: "(objectClass=shadowAccount)"
     sshkey:
       ldap_filter: "(objectClass=ldapPublicKey)"
-  nsswitchConfig:
-    passwd: [files, cache]
-    group: [files, cache]
-    shadow: []
 ```
+
+There is no `nsswitchConfig`, `cronJobSchedule`, `resources` or `tolerations` under `nsscache` in 8.x: the operator generates `nsswitch.conf`, and the nsscache pod is placed by `slurmCluster.spec.affinity` and `slurmCluster.spec.tolerations` like the rest of the control plane.
 
 ### Critical settings
 
 - **`ldap_scope: sub`** -- REQUIRED. Without this, nsscache uses `ONE_LEVEL` scope and misses entries nested under `ou=users` or `ou=groups`. This is the single most common cause of "Source map empty" errors.
-- **`ldap_rfc2307bis: 0`** -- Use 0 for standard `posixAccount`/`posixGroup` schema (RFC 2307). Set to 1 only if your directory uses RFC 2307bis (`groupOfNames` with `member` DN attributes).
+- **Every `nsscacheConfig` value is a string** -- REQUIRED in 8.x. Quote numbers (`ldap_rfc2307bis: "0"`) and write lists as one comma-separated string (`maps: "passwd,shadow,group,sshkey"`).
+- **`ldap_rfc2307bis: "0"`** -- Use `"0"` for standard `posixAccount`/`posixGroup` schema (RFC 2307). Set to `"1"` only if your directory uses RFC 2307bis (`groupOfNames` with `member` DN attributes).
 - **LDAP filters** -- Must reference `posixAccount`, `posixGroup`, `shadowAccount`. Do NOT use `user` or `group`, which are Active Directory objectClasses and will match nothing in OpenLDAP.
-- **`cronJobSchedule: "* * * * *"`** -- Syncs every minute. Adjust to `*/5 * * * *` or less frequent once initial setup is confirmed working.
+- **`fetchInterval: 60`** -- Integer seconds between directory fetches (default 60). Raise it (for example `300`) once initial setup is confirmed working.
+- **`login.groups`** -- The kit declares one shared login pod for the group `users` (`slurm-login-users-0`), and the commands below assume it. The base values recommend a group name that exists in your directory once nsscache is enabled (for this LDIF, `slurm-users`). If you change the name, the login StatefulSet and Service become `slurm-login-<group>`, so adjust the pod and Service names in the commands below.
 
 ## Step 4: Helm Upgrade and Restart
 
 ```bash
-helm upgrade slurm coreweave/slurm \
+helm upgrade slurm oci://sunk.cwcr.io/charts/slurm --version "${SUNK_VERSION:-8.3.0}" \
+  -f helm-values/base/slurm-values.yaml \
   -f helm-values/<provider>/slurm-values.yaml \
-  --set-json 'global.nodeSelector.affinity=null' \
   -n tenant-slurm
 
-# Wait for the nsscache CronJob to complete at least one run (up to 60 seconds)
+# The operator creates the nsscache Deployment; wait for it
+kubectl rollout status -n tenant-slurm deployment/slurm-nsscache --timeout=180s
+
+# Wait for at least one directory fetch (fetchInterval, 60 seconds)
 sleep 65
 
 # Restart the login pod so it picks up the new nsscache volume mounts
-kubectl delete pod slurm-login-0 -n tenant-slurm
+kubectl delete pod slurm-login-users-0 -n tenant-slurm
 
 # Wait for it to come back
-kubectl wait -n tenant-slurm pod/slurm-login-0 --for=condition=Ready --timeout=120s
+kubectl wait -n tenant-slurm pod/slurm-login-users-0 --for=condition=Ready --timeout=120s
+
+# NSSCACHE column should report ready
+kubectl get slurmcluster -n tenant-slurm
 ```
 
-Replace `<provider>` with your provider directory (e.g., `gke`, `eks`).
+Replace `<provider>` with your provider directory (e.g., `gke`, `eks`). Use the SUNK version that is already deployed (`helm list -n tenant-slurm`).
 
 ## Step 5: Fix Home Directory Ownership
 
 NFS-backed home directories are created as root when the user first logs in or a job runs. Fix ownership for each user:
 
 ```bash
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- \
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \
   chown -R 10001:10000 /home/jdoe
 ```
 
@@ -275,15 +277,15 @@ Replace `10001:10000` with the user's `uidNumber:gidNumber` and `/home/jdoe` wit
 
 ```bash
 # Check user resolution via NSS
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- getent passwd jdoe
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- getent passwd jdoe
 # Expected: jdoe:x:10001:10000:Jane Doe:/home/jdoe:/bin/bash
 
 # Check group membership
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- id jdoe
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- id jdoe
 # Expected: uid=10001(jdoe) gid=10000(slurm-users) groups=10000(slurm-users)
 
 # Submit a Slurm job as the user
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- su - jdoe -c 'srun --mem=100 whoami'
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- su - jdoe -c 'srun --mem=100 whoami'
 # Expected: jdoe
 ```
 
@@ -294,14 +296,14 @@ kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- su - jdoe -c 'srun --mem=1
 | nsscache logs show "Source map empty" | `ldap_scope` defaults to `ONE_LEVEL`, missing nested OUs | Set `ldap_scope: sub` in nsscacheConfig |
 | OpenLDAP pod crashes with "Read-only file system" | ConfigMap volume is read-only, image tries to `chown` | Add `copy-seed` init container to copy LDIFs to an emptyDir |
 | OpenLDAP logs "cannot remove /container/.../custom" | Image tries to delete LDIF dir after setup | Set env `LDAP_REMOVE_CONFIG_AFTER_SETUP=false` |
-| `getent passwd` returns nothing after helm upgrade | Login pod still has old volume mounts | Delete and recreate the pod: `kubectl delete pod slurm-login-0 -n tenant-slurm` |
+| `getent passwd` returns nothing after helm upgrade | Login pod still has old volume mounts | Delete and recreate the pod: `kubectl delete pod slurm-login-users-0 -n tenant-slurm` |
 | "Permission denied" creating files in /home/user | NFS home dir owned by root | Run `chown -R UID:GID /home/username` from the sshd container |
-| nsscache CronJob fails with LDAP connection error | OpenLDAP pod not running or service DNS not resolving | Verify with `kubectl get pods -l app=openldap -n tenant-slurm` and check service exists |
-| Users resolve but `srun` fails with "Invalid user" | Slurm compute nodes have not synced nsscache yet | Wait for the next CronJob run, then restart compute pods if needed |
+| nsscache pod (`slurm-nsscache`) logs an LDAP connection error | OpenLDAP pod not running or service DNS not resolving | Verify with `kubectl get pods -l app=openldap -n tenant-slurm` and check service exists |
+| Users resolve but `srun` fails with "Invalid user" | Slurm compute nodes have not synced nsscache yet | Wait for the next fetch (`fetchInterval` seconds), then restart compute pods if needed |
 | LDAP search returns entries but nsscache finds none | Wrong objectClass in LDAP filter (e.g., `user` instead of `posixAccount`) | Use `posixAccount`, `posixGroup`, `shadowAccount` in filters |
-| SSH key auth fails, password prompted instead | `sshkey` map missing from nsscache config or `ldapPublicKey` objectClass missing from LDIF | Add `sshkey` to `maps` list and `sshkey` section with `ldap_filter: "(objectClass=ldapPublicKey)"` |
-| `/etc/sshkey.cache` is empty or missing | nsscache CronJob did not sync SSH keys | Check CronJob logs: `kubectl logs -n tenant-slurm -l job-name --tail=50`; verify `sshkey` is in maps list |
-| SSH connection rejected with "Permission denied (publickey)" | Key in LDAP does not match client key, or sshkey.cache not mounted | Verify key matches: `kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- cat /etc/nsscache/sshkey.cache` |
+| SSH key auth fails, password prompted instead | `sshkey` map missing from nsscache config or `ldapPublicKey` objectClass missing from LDIF | Add `sshkey` to the `maps` string and an `sshkey` section with `ldap_filter: "(objectClass=ldapPublicKey)"` |
+| `/etc/sshkey.cache` is empty or missing | nsscache did not sync SSH keys | Check nsscache logs: `kubectl logs -n tenant-slurm deploy/slurm-nsscache --tail=50`; verify `sshkey` is in the `maps` string |
+| SSH connection rejected with "Permission denied (publickey)" | Key in LDAP does not match client key, or sshkey.cache not mounted | Verify key matches: `kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- cat /etc/nsscache/sshkey.cache` |
 
 ## How SSH Key Authentication Works
 
@@ -312,7 +314,7 @@ Understanding the end-to-end flow helps diagnose issues and explains why each co
 ```
 ┌──────────┐     ┌──────────────┐     ┌──────────────────┐     ┌───────────────┐
 │  Admin    │────>│   OpenLDAP   │────>│  nsscache        │────>│ K8s Secrets   │
-│ (LDIF)   │     │  (directory) │     │  (CronJob)       │     │ (cache files) │
+│ (LDIF)   │     │  (directory) │     │  (Deployment)    │     │ (cache files) │
 └──────────┘     └──────────────┘     └──────────────────┘     └───────┬───────┘
                                                                        │
                                                                        │ projected
@@ -328,11 +330,11 @@ Understanding the end-to-end flow helps diagnose issues and explains why each co
 
 1. **Admin adds SSH key to LDAP.** The user's LDIF entry includes `objectClass: ldapPublicKey` and one or more `sshPublicKey` attributes containing the user's public key(s).
 
-2. **nsscache CronJob syncs keys.** The CronJob runs on the configured schedule (default: every minute). It queries LDAP for all entries matching `(objectClass=ldapPublicKey)`, extracts the `sshPublicKey` attributes, and writes them to `/etc/nsscache/sshkey.cache` in the format `username:ssh-ed25519 AAAA...`.
+2. **nsscache syncs keys.** The `slurm-nsscache` Deployment fetches every `fetchInterval` seconds (default: 60). It queries LDAP for all entries matching `(objectClass=ldapPublicKey)`, extracts the `sshPublicKey` attributes, and writes them to `/etc/nsscache/sshkey.cache` in the format `username:ssh-ed25519 AAAA...`.
 
-3. **CronJob stores cache as K8s Secret.** The `nsscache-update.sh` script creates/updates a Secret named `slurm-nsscache-sshkey` containing the `sshkey.cache` file.
+3. **nsscache stores the cache as a K8s Secret.** The `nsscache-update.sh` script creates/updates a Secret named `slurm-nsscache-sshkey` containing the `sshkey.cache` file.
 
-4. **Secret projected into pods.** The Helm chart's `nsscache-results` projected volume mounts Secrets for each map (passwd, shadow, group, sshkey) into `/etc/nsscache/` on all Slurm pods (login, compute, controller).
+4. **Secret projected into pods.** The operator's `nsscache-results` projected volume mounts Secrets for each map (passwd, shadow, group, sshkey) into `/etc/nsscache/` on all Slurm pods (login, compute, controller).
 
 5. **User initiates SSH connection.** The user runs `ssh -p <port> username@<login-node-address>`.
 
@@ -342,16 +344,17 @@ Understanding the end-to-end flow helps diagnose issues and explains why each co
 
 8. **sshd validates the key.** If the user's offered key matches one returned by the script, authentication succeeds and the user gets a shell.
 
-### Key files in the Helm chart
+### Operator-managed objects
 
-| File | Purpose |
-|------|---------|
-| `scripts/nsscache-authorized-keys-command.py` | Python script invoked by sshd to look up SSH keys from cache |
-| `scripts/nsscache-update.sh` | Shell script run by the CronJob to sync LDAP data and create K8s Secrets |
-| `templates/config/sshd-conf-configmap.yaml` | Adds `AuthorizedKeysCommand` directive when nsscache is enabled |
-| `templates/config/nsscache-conf-configmap.yaml` | Generates nsscache.conf from Helm values |
-| `templates/nsscache-update-cronjob.yaml` | CronJob definition, RBAC, and ConfigMap for the update script |
-| `templates/_helpers.tpl` (`nsscache.volumeMounts`) | Mounts nsscache results, script, and configs into all pod types |
+In 8.x the slurm chart renders only the `SlurmCluster` and `NodeSet` resources. The SUNK operator creates everything nsscache needs from the `nsscache` values (names for release `slurm`). Do not edit these objects: change the Helm values instead.
+
+| Object | Purpose |
+|--------|---------|
+| Deployment `slurm-nsscache` | Runs `nsscache-update.sh` every `fetchInterval` seconds to sync the directory |
+| Secrets `slurm-nsscache-passwd`, `-shadow`, `-group`, `-sshkey` | One cache file per map, projected into the Slurm pods |
+| ConfigMap `slurm-nsscache-conf` | Generated `nsscache.conf` and `nsswitch.conf`, plus the update script |
+| ConfigMap `slurm-nsscache-authorized-keys-command` | Python script invoked by sshd to look up SSH keys from the cache |
+| ConfigMap `slurm-sshd-conf` | sshd configuration for the login pods, including the `AuthorizedKeysCommand` directive |
 
 ## First Login: End-to-End Walkthrough
 
@@ -399,15 +402,15 @@ kubectl exec -n tenant-slurm deployment/openldap -- \
 ### 4. Wait for nsscache sync and verify
 
 ```bash
-# Wait for the next CronJob run (up to 60 seconds)
+# Wait for the next nsscache fetch (up to 60 seconds)
 sleep 65
 
 # Verify user resolution
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- getent passwd testuser
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- getent passwd testuser
 # Expected: testuser:x:10001:10000:Test User:/home/testuser:/bin/bash
 
 # Verify SSH key cache contains the key
-kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- cat /etc/nsscache/sshkey.cache
+kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- cat /etc/nsscache/sshkey.cache
 # Expected: testuser:ssh-ed25519 AAAAC3...
 ```
 
@@ -415,7 +418,7 @@ kubectl exec -n tenant-slurm slurm-login-0 -c sshd -- cat /etc/nsscache/sshkey.c
 
 ```bash
 # Port-forward the login node's SSH port
-kubectl port-forward -n tenant-slurm svc/slurm-login 2222:22 &
+kubectl port-forward -n tenant-slurm svc/slurm-login-users 2222:22 &
 
 # SSH using the test key
 ssh -i /tmp/sunk-test-key -p 2222 -o StrictHostKeyChecking=no testuser@localhost
@@ -427,19 +430,19 @@ srun --mem=100 hostname   # runs on a compute node
 
 ### 6. For production: expose via LoadBalancer
 
-Instead of port-forwarding, set `login.service.type: LoadBalancer` in your Helm values:
+Instead of port-forwarding, set `login.common.service.type: LoadBalancer` in your Helm values (the EKS overlay already does). When `externalTrafficPolicy` is unset the operator default is `Local`:
 
 ```yaml
 login:
-  service:
-    type: LoadBalancer
-    externalTrafficPolicy: ""
+  common:
+    service:
+      type: LoadBalancer
 ```
 
 After `helm upgrade`, get the external IP:
 
 ```bash
-kubectl get svc -n tenant-slurm slurm-login -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+kubectl get svc -n tenant-slurm slurm-login-users -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
 ```
 
 Users can then SSH directly: `ssh -i ~/.ssh/mykey username@<external-ip>`
@@ -464,11 +467,11 @@ nsscacheConfig:
     ldap_uri: "ldap://corp-ldap.example.com:389"
     ldap_base: "dc=corp,dc=example,dc=com"
     ldap_bind_dn: "cn=sunk-reader,ou=service-accounts,dc=corp,dc=example,dc=com"
-    ldap_rfc2307bis: 1   # 1 for Active Directory / RFC 2307bis
+    ldap_rfc2307bis: "1"   # "1" for Active Directory / RFC 2307bis
     ldap_scope: sub
 ```
 
-For Active Directory, use `ldap_rfc2307bis: 1` and adjust LDAP filters to match your schema. AD stores SSH keys differently; you may need the `msDS-cloudExtensionAttribute` or a custom schema extension.
+For Active Directory, use `ldap_rfc2307bis: "1"` and adjust LDAP filters to match your schema. AD stores SSH keys differently; you may need the `msDS-cloudExtensionAttribute` or a custom schema extension.
 
 ### Path 3: SCIM (Okta, Azure AD)
 
@@ -484,4 +487,4 @@ nsscacheConfig:
     scim_path_ssh_keys: urn:ietf:params:scim:schemas:extension:posix:2.0:User/sshPublicKey
 ```
 
-Use `nsscache.existingSecret` to store the SCIM auth token.
+Use `nsscache.existingSecret` to store the SCIM auth token, under the key `nsscache-scim-auth-token`.

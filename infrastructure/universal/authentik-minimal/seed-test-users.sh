@@ -103,7 +103,7 @@ Private keys for SSH tests are in: $KEY_DIR
     $KEY_DIR/test_user_2_ed25519
 
 Verify over LDAP (replace bind DN + password with yours):
-    kubectl exec -n tenant-slurm slurm-login-0 -c sssd -- \\
+    kubectl exec -n tenant-slurm slurm-login-users-0 -c sshd -- \\
         ldapsearch -H ldap://authentik-outpost-ldap-outpost.authentik.svc.cluster.local \\
         -D cn=<ldapsvc>,DC=ldap,DC=goauthentik,DC=io -w <pw> \\
         -b DC=ldap,DC=goauthentik,DC=io "(cn=test_user_1)" uidNumber sshPublicKey

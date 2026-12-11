@@ -3,6 +3,10 @@
 Throwaway single-replica authentik deployment for validating the
 `configure-sunk-authentik-sssd` skill. **Not for production.**
 
+> SSSD was removed in SUNK 8.0 (directory users come only from nsscache), so
+> the authentik + SSSD path this directory supports cannot work as written on
+> SUNK 8.x. Nothing here has been validated on 8.x.
+
 ## When to use this
 
 You want to prove the authentik-path SKILL works end-to-end on a cheap

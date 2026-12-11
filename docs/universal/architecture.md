@@ -4,28 +4,37 @@ SUNK (Slurm on Kubernetes) runs each Slurm "node" as a Kubernetes pod, turning a
 
 ## Component Map
 
-SUNK is deployed via two Helm charts plus a handful of infrastructure manifests.
+SUNK is deployed via two Helm charts plus a handful of infrastructure manifests. Both charts are published at the same version as the SUNK release (for example `8.3.0`).
 
-### Helm chart: `coreweave/sunk` (SUNK Operator)
-
-| Component | Pod name pattern | Role |
-|-----------|-----------------|------|
-| SUNK Operator | `sunk-operator-*` | Watches SunkCluster CRDs, manages compute pod lifecycle, applies the lock taint to nodes running compute pods |
-| Syncer | `sunk-syncer-*` | Bidirectional state sync between Slurm and Kubernetes. Exposes Prometheus metrics on `:8080/metrics` |
-| Pod Scheduler | `sunk-scheduler-*` | Allows native Kubernetes pods to be scheduled through Slurm (set `schedulerName` on the pod spec) |
-
-### Helm chart: `coreweave/slurm` (Slurm)
+### Helm chart: `oci://sunk.cwcr.io/charts/sunk` (SUNK Operator)
 
 | Component | Pod name pattern | Role |
 |-----------|-----------------|------|
-| Controller | `slurm-controller-0` | Runs `slurmctld`. StatefulSet with a PVC for persistent state |
+| SUNK Operator | `sunk-controller-manager-*` | Watches `SlurmCluster` and `NodeSet` resources, builds every Slurm component from them, manages compute pod lifecycle, applies the lock taint to nodes running compute pods |
+
+The chart also installs the CRDs (`slurmclusters`, `nodesets`, `nodeslices`) and can optionally install the NVIDIA device plugin and MOCO (both disabled in the kit's base values).
+
+### Helm chart: `oci://sunk.cwcr.io/charts/slurm` (Slurm)
+
+The chart renders one `SlurmCluster` resource (named after the Helm release, which is also the Slurm cluster name) and one `NodeSet` per enabled `compute.nodes.<key>`. The SUNK operator builds everything below from those resources, in the Slurm namespace. A value left unset takes the operator default.
+
+| Component | Pod name pattern | Role |
+|-----------|-----------------|------|
+| Controller | `slurm-controller-*` | Runs `slurmctld`. Deployment with a PVC (`slurm-slurmctld-state`) for persistent state |
 | Accounting | `slurm-accounting-*` | Runs `slurmdbd`. Connects to MySQL for job accounting |
-| REST API | `slurm-rest-*` | Runs `slurmrestd`. HTTP API for programmatic job submission |
-| Login | `slurm-login-0` | SSH entry point. Runs `sshd` plus Slurm client tools. Users land here |
-| Compute (NodeSet) | `slurm-<nodeset>-<N>` | Runs `slurmd`. One pod per Slurm "node". Each is scheduled onto a Kubernetes node |
+| REST API | `slurm-restd-*` | Runs `slurmrestd`. HTTP API for programmatic job submission. Created only when `rest.enabled: true` |
+| Login | `slurm-login-users-0` | SSH entry point. Runs `sshd` plus Slurm client tools. Users land here. One StatefulSet per entry in `login.groups` (the kit declares the group `users`) |
+| Compute (NodeSet) | `slurm-<nodeset>-<NNN>-<NNN>` (e.g. `slurm-cpu-workers-000-015`) | Runs `slurmd`. One pod per Slurm "node". Each is scheduled onto a Kubernetes node |
 | Munge | sidecar in each pod | Shared-secret authentication between all Slurm daemons |
-| Secret Job | `slurm-secret-job-*` | One-shot Job that generates JWT tokens and munge keys on first install |
-| Cleanup Completing | `slurm-cleanup-*` | Job that cleans up after completing Slurm jobs |
+| Syncer | `slurm-syncer-*` | Bidirectional state sync between Slurm and Kubernetes. Source of the Slurm metrics (see the [monitoring guide](monitoring-guide.md)) |
+| Pod Scheduler | `slurm-scheduler-*` | Allows native Kubernetes pods to be scheduled through Slurm (set `schedulerName` on the pod spec; the kit pins the name to `sunk`) |
+| Hooks API | `slurm-hooksapi-*` | Deployment and Service created by the operator alongside the syncer and scheduler |
+| JWT Secret Job | `slurm-jwt-secret-job-*` | One-shot Job run by the operator that creates the `slurm-syncer` Secret used by the syncer, scheduler and hooks API |
+| Cleanup Completing | `slurm-cleanup-completing-*` | Deployment that cleans up after completing Slurm jobs |
+| nsscache (optional) | `slurm-nsscache-*` | Deployment that syncs directory users (LDAP or SCIM). Created only when `nsscache.enabled: true` |
+| MySQL | `moco-slurm-0` | MOCO `MySQLCluster` named `slurm`, created when `accounting.database.backend: moco` |
+
+`kubectl get slurmcluster -n tenant-slurm` shows per-component readiness; the READY column reads `Ready` once the operator has finished building the cluster.
 
 ### Infrastructure (not Helm-managed)
 
@@ -49,13 +58,14 @@ SUNK is deployed via two Helm charts plus a handful of infrastructure manifests.
 kube-system          Provider system pods, NVIDIA device plugin
 cert-manager         cert-manager controller, cainjector, webhook
 moco-system          MOCO MySQL operator
-sunk                 SUNK operator, syncer, pod scheduler
+sunk                 SUNK operator
 tenant-slurm         Everything Slurm: controller, login, compute, REST,
-                     accounting, NFS server, MySQL instance, secret jobs
+                     accounting, syncer, pod scheduler, hooks API,
+                     NFS server, MySQL instance, JWT secret job
 monitoring           DCGM Exporter, monitoring CRDs (optional)
 ```
 
-All SUNK operator components live in `sunk`. All Slurm workload components live in `tenant-slurm`. This separation keeps operator-level concerns (CRD controllers, cluster-wide scheduling) isolated from the tenant workload.
+The SUNK operator lives in `sunk`. Everything it builds for a Slurm cluster, including the per-cluster syncer and pod scheduler, lives in `tenant-slurm`. This separation keeps the cluster-wide operator and CRDs isolated from the tenant workload.
 
 ## The Lock Taint
 
@@ -82,7 +92,7 @@ tolerations:
     effect: NoExecute
 ```
 
-This applies to: operator, syncer, controller, accounting, REST, login, secret job, cleanup job, NFS server, and any other pod you deploy. The `helm-values/` files in this repo already include these tolerations.
+There are three places to set it: `operator.tolerations` in the sunk chart, `slurmCluster.spec.tolerations` in the slurm chart (one list for the whole control plane: controller, accounting, REST, syncer, scheduler), and `login.common.pod.tolerations` for login pods. The NFS server and any other pod you deploy need it too. The `helm-values/` files in this repo already include these tolerations.
 
 **Part 2: Patch provider system pods.** Provider-managed system deployments and DaemonSets do not know about the SUNK taint. Run the appropriate patch script for your provider after compute pods join. Providers may revert these patches during cluster upgrades, so re-run the script if connectivity or DNS breaks after an upgrade.
 
@@ -100,18 +110,18 @@ User
   |
   | SSH
   v
-Login Pod (slurm-login-0)
+Login Pod (slurm-login-users-0)
   |
   | Slurm RPC
   v
-Controller Pod (slurm-controller-0)  <-->  Accounting Pod (slurmdbd)  <-->  MySQL (MOCO)
+Controller Pod (slurm-controller-*)  <-->  Accounting Pod (slurmdbd)  <-->  MySQL (MOCO, moco-slurm-0)
   |
   | Slurm RPC
   v
-Compute Pods (slurm-<nodeset>-N)  <-->  NFS Server (shared /home)
+Compute Pods (slurm-<nodeset>-NNN-NNN)  <-->  NFS Server (shared /home)
   ^
   |
-SUNK Operator (applies lock taint, manages pod lifecycle)
+SUNK Operator (builds the cluster from SlurmCluster + NodeSets, applies lock taint)
   |
 Syncer (bidirectional Slurm <-> K8s state sync)
 ```
@@ -120,9 +130,9 @@ Syncer (bidirectional Slurm <-> K8s state sync)
 
 | Volume | Type | Mount | Purpose |
 |--------|------|-------|---------|
-| Shared home | NFS (in-cluster server or managed NFS) | `/home` on all pods | User home directories, job scripts, shared data |
-| Controller state | PVC (provider StorageClass) | Controller pod | Persistent Slurm state across restarts |
-| MySQL data | PVC (provider StorageClass) | MOCO MySQL pod | Slurm accounting database |
-| SSH keys | PVC (provider StorageClass) | Login pod | Host keys for consistent SSH fingerprints |
+| Shared home | NFS (in-cluster server or managed NFS) | `/home` on login and compute pods (`login.common.pod.volumes` and `compute.volumes`) | User home directories, job scripts, shared data |
+| Controller state | PVC `slurm-slurmctld-state` (provider StorageClass) | Controller pod | Persistent Slurm state across restarts |
+| MySQL data | PVC `mysql-data-moco-slurm-0` (provider StorageClass) | MOCO MySQL pod | Slurm accounting database |
+| SSH keys | PVC `slurm-ssh-host-keys` (provider StorageClass) | Login pod | Host keys for consistent SSH fingerprints |
 
 The in-cluster NFS server bridges the `ReadWriteOnce` limitation of most block storage by exposing a single persistent volume as a network filesystem accessible by all pods. For production, use a managed NFS service (Google Filestore, Amazon EFS) or a customer-provided parallel filesystem (Weka, Lustre) instead of the in-cluster NFS server.
