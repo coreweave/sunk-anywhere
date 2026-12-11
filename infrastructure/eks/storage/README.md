@@ -1,7 +1,7 @@
 # EKS storage — shared `/home` for SUNK
 
-Two paths provide a `ReadWriteMany` `slurm-home` PVC in the `slurm` namespace.
-Pick one. Both converge on the same PVC name, so `slurm-values.yaml` stays identical.
+Two paths provide a `ReadWriteMany` `slurm-home` PVC in the `tenant-slurm` namespace.
+Pick one. Both converge on the same PVC name.
 
 Per [docs/eks/conventions.md](../../../docs/eks/conventions.md).
 
@@ -32,15 +32,47 @@ This is the default for the sub-$50/day budget profile.
 
 ## How helm references it
 
-Both paths expose a PVC named `slurm-home` in the `slurm` namespace. In `slurm-values.yaml`:
+The slurm chart has no dedicated home-volume key in 8.x; `/home` is an ordinary
+volume on the login and compute pods, mounted at `/home` by
+`helm-values/base/slurm-values.yaml`.
+
+**Path 2 (NFS-server pod)** is what `helm-values/eks/slurm-values.yaml` ships. It
+mounts the export directly by the Service ClusterIP, because the kubelet cannot
+resolve cluster DNS names for NFS mounts:
 
 ```yaml
 login:
-  home:
-    existingClaim: slurm-home
+  common:
+    pod:
+      volumes:
+        - name: shared-home
+          nfs:
+            server: "10.100.97.110"
+            path: /
 compute:
-  home:
-    existingClaim: slurm-home
+  volumes:
+    - name: shared-home
+      nfs:
+        server: "10.100.97.110"
+        path: /
+```
+
+**Path 1 (EFS)** has no NFS Service, so point the same `shared-home` volume at the
+`slurm-home` PVC instead. This variant has not been validated on 8.x:
+
+```yaml
+login:
+  common:
+    pod:
+      volumes:
+        - name: shared-home
+          persistentVolumeClaim:
+            claimName: slurm-home
+compute:
+  volumes:
+    - name: shared-home
+      persistentVolumeClaim:
+        claimName: slurm-home
 ```
 
 ## Switching paths

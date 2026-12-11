@@ -472,7 +472,7 @@ After the base deployment is verified:
 | User authentication | `configure-sunk-user-auth` | OpenLDAP, nsscache, SSH public key injection |
 | System pod patching | `patch-gke-system-tolerations` | Automated fix for system pods evicted by the lock taint |
 | Helm upgrades | `upgrade-sunk-on-gke` | Full upgrade checklist with pre/post checks |
-| SkyPilot integration | `connect-skypilot-to-sunk` | Kubernetes-native job submission via SkyPilot |
+| SkyPilot integration | `connect-skypilot-to-sunk` | Slurm job submission via SkyPilot (over SSH to the login node) |
 
 See also:
 

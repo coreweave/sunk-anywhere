@@ -344,11 +344,11 @@ helm upgrade --install sunk oci://sunk.cwcr.io/charts/sunk --version 8.3.0 \
 
 This is the most complex step. Every section has GKE-specific adaptations.
 
-Two template values files are provided:
-- **`helm-values/gke/slurm-values-minimal.yaml`**: CPU-only, nsscache disabled. Use for dev/test.
-- **`helm-values/gke/slurm-values-full.yaml`**: Adds GPU workers, nsscache/LDAP, and the SUNK pod scheduler.
+The values are layered from two files:
+- **`helm-values/base/slurm-values.yaml`**: provider-neutral defaults (dev/test sizing, nsscache disabled).
+- **`helm-values/gke/slurm-values.yaml`**: the GKE overlay (node pool affinity, storage classes, GPU driver s6 scripts).
 
-Copy the appropriate template and customize it. The inline example below matches the minimal profile.
+Edit those files for your cluster. The inline example below is their merged CPU-only view.
 
 The deploy command below layers `helm-values/base/slurm-values.yaml` and
 `helm-values/gke/slurm-values.yaml`. In 8.x the slurm chart renders one
@@ -1005,7 +1005,7 @@ At least **2x e2-standard-4** (4 vCPU, 16 GiB each). Provides ~7.8 allocatable C
 
 ### Resource profiles: minimal vs production
 
-Use `slurm-values-minimal.yaml` for dev/test and `slurm-values-full.yaml` for production. Key differences:
+The shipped base and GKE values are sized for dev/test (the Minimal column). For production, raise them in your overlay. Key differences:
 
 | Component | Minimal (dev) | Production |
 |-----------|--------------|------------|
@@ -1074,4 +1074,4 @@ After base deployment is verified, add these capabilities:
 | **GPU workers** | `skills/gke/add-gpu-nodes-to-gke` | Add GPU node pools and configure Slurm gres for GPU scheduling |
 | **GPU monitoring** | `skills/universal/setup-sunk-gpu-monitoring` | Deploy DCGM Exporter and configure Prometheus/GMP scraping |
 | **GKE system pod patching** | `skills/gke/patch-gke-system-tolerations` | Fix system pods evicted by the SUNK lock taint |
-| **SkyPilot integration** | `skills/universal/connect-skypilot-to-sunk` | Enable Kubernetes-native job submission via SkyPilot |
+| **SkyPilot integration** | `skills/universal/connect-skypilot-to-sunk` | Submit Slurm jobs via SkyPilot (over SSH to the login node) |
